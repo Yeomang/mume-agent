@@ -25,3 +25,6 @@ pandas-market-calendars>=4.6.0
 
 # Supabase
 supabase>=2.0.0
+
+# Open API 앱키 암호화 전달 (api_key_crypto)
+cryptography>=42.0.0

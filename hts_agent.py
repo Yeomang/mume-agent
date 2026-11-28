@@ -146,7 +146,8 @@ async def verify_agent_key(request: Request, call_next):
             return JSONResponse(status_code=401, content={"detail": "Invalid agent key"})
     response = await call_next(request)
     # 폴링성 GET 요청은 로깅 제외 (health, monitor, status, logs, processes 등)
-    _skip_log = {"/health", "/monitor", "/status", "/logs", "/processes", "/password-status", "/deploy-status", "/cert-status"}
+    _skip_log = {"/health", "/monitor", "/status", "/logs", "/processes", "/password-status", "/deploy-status", "/cert-status",
+                 "/api-key/status", "/api-key/public-key"}
     if request.url.path not in _skip_log:
         _agent_logger.info(f"{request.method} {request.url.path} → {response.status_code}")
     return response
@@ -758,6 +759,107 @@ def delete_passwords(payload: dict = Body(...)):
 
     write_log("DELETE_PASSWORD", "config", f"user={user}, deleted={','.join(deleted) or 'none'}")
     return {"message": "비밀번호가 삭제되었습니다.", "deleted": deleted}
+
+
+# ─────────────────────────────────────
+# Open API 앱키 (콘솔 웹 등록)
+# 브라우저가 이 서버의 공개키로 암호화하고 콘솔은 암호문만 전달한다 — 앱키는 이 서버의 자격 증명 관리자에만 남는다.
+# ─────────────────────────────────────
+
+def _api_key_target(payload: dict) -> tuple[str, int, str]:
+    user = (payload.get("user") or "").strip()
+    try:
+        account = int(payload.get("account"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="account(계좌순번)가 필요합니다.")
+    ciphertext = payload.get("ciphertext") or ""
+    if not user:
+        raise HTTPException(status_code=400, detail="user는 필수입니다.")
+    return user, account, ciphertext
+
+
+def _api_key_check(user: str, account: int, ciphertext: str) -> tuple[str, str, dict]:
+    """암호문을 풀고 조회로 확인 → (앱키, 시크릿, 확인 결과). 실패하면 400."""
+    import api_key_crypto
+    from meritz_api import MeritzApiError, MeritzClient
+    try:
+        app_key, app_secret = api_key_crypto.decrypt_credentials(ciphertext, user, account)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    client = MeritzClient(app_key, app_secret, read_only=True)
+    try:
+        holdings = client.holdings()
+        usd = next((c["est_deposit"] for c in client.currencies() if c["currency"] == "USD"), None)
+    except MeritzApiError as e:
+        raise HTTPException(status_code=400, detail=f"메리츠 조회 실패 — 앱키·시크릿을 확인해 주세요: {e.rsp_msg or e}")
+    found = [{"symbol": h["symbol"], "qty": int(h["qty"])} for h in holdings if h["qty"] > 0]
+    # 콘솔에 기록된 이 계좌 잔고와 같은지 — 다른 계좌의 앱키를 잘못 넣는 것을 막기 위한 참고
+    recorded = None
+    try:
+        from supabase_client import get_supabase_client
+        from automation_target_store import get_auth_user_id_for
+        sb, uid = get_supabase_client(), get_auth_user_id_for(user)
+        if sb and uid:
+            rows = (sb.table("account_stock_balance").select("stock_code, holding_qty")
+                    .eq("auth_user_id", uid).eq("user_name", user).eq("account_index", account).execute().data or [])
+            recorded = sorted((r["stock_code"], int(r.get("holding_qty") or 0)) for r in rows if int(r.get("holding_qty") or 0) > 0)
+    except Exception:
+        recorded = None
+    match = None if recorded is None else recorded == sorted((h["symbol"], h["qty"]) for h in found)
+    return app_key, app_secret, {"holdings": found, "usd_deposit": usd, "matches_recorded": match,
+                                 "recorded": [{"symbol": s_, "qty": q} for s_, q in (recorded or [])]}
+
+
+@app.get("/api-key/public-key")
+def api_key_public_key():
+    try:
+        import api_key_crypto
+        return api_key_crypto.public_key_info()
+    except ImportError:
+        raise HTTPException(status_code=503, detail="이 서버에 암호화 패키지(cryptography)가 없습니다 — 에이전트를 업데이트해 주세요.")
+
+
+@app.get("/api-key/status")
+def api_key_status(accounts: str = ""):
+    """accounts: '사용자:계좌순번,…' → 계좌별 앱키 등록 여부 (값은 돌려주지 않음)."""
+    from secrets_manager import get_api_credentials
+    out = []
+    for item in [a for a in accounts.split(",") if a.strip()]:
+        user, _, acc = item.strip().rpartition(":")
+        try:
+            out.append({"user": user, "account": int(acc), "registered": get_api_credentials(user, int(acc)) is not None})
+        except ValueError:
+            continue
+    return {"accounts": out}
+
+
+@app.post("/api-key/verify")
+def api_key_verify(payload: dict = Body(...)):
+    """앱키를 풀어 조회만 해 보고 결과를 돌려준다 (저장 안 함) — 사람이 계좌가 맞는지 보고 저장하게."""
+    user, account, ciphertext = _api_key_target(payload)
+    _, _, info = _api_key_check(user, account, ciphertext)
+    write_log("API_KEY_VERIFY", "config", f"user={user}, account={account}")
+    return info
+
+
+@app.post("/api-key/save")
+def api_key_save(payload: dict = Body(...)):
+    """확인한 같은 암호문을 다시 받아 한 번 더 확인한 뒤 저장한다."""
+    from secrets_manager import set_api_credentials
+    user, account, ciphertext = _api_key_target(payload)
+    app_key, app_secret, info = _api_key_check(user, account, ciphertext)
+    set_api_credentials(user, account, app_key, app_secret)
+    write_log("API_KEY_SAVE", "config", f"user={user}, account={account}")
+    return {"message": f"{user} {account}번 계좌 앱키를 저장했습니다. 다음 작업부터 Open API로 처리합니다.", **info}
+
+
+@app.post("/api-key/delete")
+def api_key_delete(payload: dict = Body(...)):
+    from secrets_manager import delete_api_credentials
+    user, account, _ = _api_key_target(payload)
+    ok = delete_api_credentials(user, account)
+    write_log("API_KEY_DELETE", "config", f"user={user}, account={account}, deleted={ok}")
+    return {"message": "앱키를 삭제했습니다. 다음 작업부터 HTS로 처리합니다." if ok else "저장된 앱키가 없습니다.", "deleted": ok}
 
 
 # ─────────────────────────────────────

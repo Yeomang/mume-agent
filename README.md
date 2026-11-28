@@ -12,6 +12,7 @@
 
 | 날짜 | 내용 |
 |------|------|
+| 2026-11-28 | [`api-migration`] 콘솔 웹 앱키 등록용 엔드포인트 — `GET /api-key/public-key`(이 서버 전용 RSA-OAEP 공개키, 개인키는 Credential Manager — 못 쓰면 `data/.api_key_rsa.pem` 권한 600), `GET /api-key/status`, `POST /api-key/verify`(풀어서 조회만, 콘솔 기록 잔고와 비교), `POST /api-key/save`(같은 암호문 재확인 후 저장), `POST /api-key/delete`. 암호문 안의 사용자·계좌가 요청과 다르거나 10분 지나면 거부(`api_key_crypto.py`). `requirements.txt`에 `cryptography` |
 | 2026-11-28 | [`api-migration`] 일별 계좌수익률 API(`api_collect.save_daily_return_via_api`) — HTS [2363] CSV와 같은 모양으로 저장해 기존 `sync_daily_return_to_db`로 올림. 오늘 계좌평가액 = 자산평가 `aset_vltn_amt`, 마지막 저장일 뒤 빈 날(작업 안 도는 일·월)은 직전 값(콘솔 총자산이 날짜별 전 계좌 합이라 한 계좌만 비면 그날이 꺼져 보임, 14일 넘게 비면 오늘만), 입출금은 거래내역 실제 날짜로(입금·출금 적요 중 배당·세금·이자·이용료·환전 제외 — 2026년 HTS 입출금 3건과 원 단위 일치), 매매금액은 그날 주문 체결금액 × 지금 환율(근사). 실패해도 체결 반영은 계속. 이제 아침 작업도 모든 계좌가 API면 HTS 로그인 생략 → API 계좌는 네 작업 모두 HTS 없이 동작. 거래내역 '자료 없음' 5822 처리, 토큰 발급 연결 실패 시 5초 뒤 1회 재시도 |
 | 2026-11-28 | [`api-migration`] 절세 매매 API(`hts_tax_trades`) — 앱키 있는 계좌는 체결·잔고 확인, 매도·재매수 주문, 덜 체결된 주문 취소를 API로. 취소는 이 절세 매매의 주문번호만(`api_orders.cancel_orders`) — HTS 일괄취소는 같은 시간외 작업의 다른 종목 주문까지 취소할 수 있었음. 응답 없는 주문은 다시 내지 않음(두 번 팔리거나 사지 않게). 이제 시간외 작업도 모든 계좌가 API면 HTS 로그인 생략. `place_orders`가 접수 주문번호·결과 불확실 여부를 돌려줌 |
 | 2026-11-28 | [`api-migration`] 실주문 시험 스크립트 `scripts/meritz_order_test.py` — 사람이 직접 실행, 주문마다 y 확인. 체결 안 될 가격의 1주 LOC 매수·지정가 매수·LOC 매도와 MOC 매수·MOC 매도를 넣고 접수·상태·취소까지 확인 (MOC 매수 접수 여부, 시간외 지정가 확인용) |
@@ -184,6 +185,7 @@ mume-agent/
 ├── meritz_convert.py             # 메리츠 API 응답 → HTS CSV 전처리 결과와 같은 DataFrame (체결내역·잔고)
 ├── api_collect.py                # 아침 작업 API 수집 — 앱키 있는 계좌의 체결·잔고·예수금을 HTS 경로와 같은 CSV로 저장
 ├── api_orders.py                 # 저녁 작업 API 주문 — 미체결 확인·매도/매수 주문·당일 주문내역 (HTS 주문 화면 대신)
+├── api_key_crypto.py             # 콘솔 웹 앱키 등록용 서버 키 (브라우저가 공개키로 암호화 → 이 서버만 풂)
 │
 ├── hts_agent.bat                 # 무한루프 래퍼 — 에이전트 종료 시 자동 재시작
 ├── main_morning.bat              # 아침 작업 직접 실행 bat
@@ -242,6 +244,9 @@ mume-agent/
 | GET/POST | `/vr/configure` | VR 알림(무매 봇/VR 전용 봇/끔) 변경 |
 | GET/POST | `/vr/passwords` | VR 비밀번호 등록 상태 조회·VR 전용 비밀번호 저장/초기화 (값은 돌려주지 않음) |
 | GET | `/deploy-status` | 마지막 배포 시각(`deployed_at` — 실제로 파일이 바뀐 때, `checked_at` — 마지막 확인) + 설치 버전(`version`: 배포 zip의 `agent_version.py`) + `db_mode`(token/anon) |
+| GET | `/api-key/public-key` | [api-migration] 앱키 암호화용 이 서버 공개키 |
+| GET | `/api-key/status?accounts=사용자:계좌,…` | [api-migration] 계좌별 Open API 앱키 등록 여부 |
+| POST | `/api-key/verify` · `/api-key/save` · `/api-key/delete` | [api-migration] 암호화된 앱키 확인(조회만)·저장·삭제 |
 
 **작업 실행 흐름 (`/run`):**
 
@@ -473,7 +478,7 @@ set_api_credentials(user="홍길동", account_index=3, app_key="****", app_secre
 get_api_credentials(user="홍길동", account_index=3)  # → (app_key, app_secret) 또는 None
 ```
 
-서버에서 앱키 등록: `python scripts/meritz_set_key.py 홍길동 3` (화면에 안 보이게 입력 → 잔고 조회로 계좌 확인 → 저장). 앱키는 콘솔·DB로 보내지 않는다.
+콘솔 웹 등록(권장): 자동화 탭 초기 설정 ⑧ — 브라우저가 이 서버의 공개키로 암호화해 콘솔은 암호문만 전달. 서버에서 직접 등록: `python scripts/meritz_set_key.py 홍길동 3` (화면에 안 보이게 입력 → 잔고 조회로 계좌 확인 → 저장). 앱키는 콘솔·DB로 보내지 않는다.
 
 #### automation_target_store.py — 자동화 대상 관리
 
