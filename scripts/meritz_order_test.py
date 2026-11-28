@@ -9,6 +9,7 @@
   2. 지정가 매수 현재가의 50% — 체결 안 됨 (장 마감 후 실행하면 시간외 지정가 시험)
   3. LOC 매도   현재가의 200% — 체결 안 됨 (1주 이상 보유 필요)
   4. MOC 매수   ⚠️ 시장가라 취소 못 하면 장 마감에 1주 체결됨 — 접수 직후 바로 취소
+  5. MOC 매도   ⚠️ 같음 — 취소 못 하면 장 마감에 1주 팔림 (1주 이상 보유 필요)
 각 주문은 접수 → 당일 주문내역으로 상태 확인 → 취소 → 취소 확인까지 한다.
 .env 의 MERITZ_APP_KEY / MERITZ_APP_SECRET 계좌로 주문한다.
 """
@@ -88,8 +89,12 @@ def main():
         run_case(client, "SELL", symbol, vendor, "LOC", high)
     else:
         print("\n▶ LOC 매도 시험: 매도 가능 수량이 없어 건너뜀")
-    print("\n⚠️ 다음은 MOC 매수입니다. 접수 직후 취소하지만, 취소가 안 되면 장 마감에 1주가 시장가로 체결됩니다.")
+    print("\n⚠️ 다음은 MOC 매수·매도입니다. 접수 직후 취소하지만, 취소가 안 되면 장 마감에 1주가 시장가로 체결됩니다.")
     run_case(client, "BUY", symbol, vendor, "MOC", None)
+    if held and held["sellable_qty"] >= 1:
+        run_case(client, "SELL", symbol, vendor, "MOC", None)
+    else:
+        print("\n▶ MOC 매도 시험: 매도 가능 수량이 없어 건너뜀")
     print("\n끝. 마지막으로 MTS/HTS 미체결 목록이 비어 있는지 확인하세요.")
 
 
