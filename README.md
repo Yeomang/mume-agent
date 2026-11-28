@@ -4,7 +4,7 @@
 
 웹 콘솔([mume-console](../mume-console))에서 HTTP API로 제어하며, 스케줄 또는 수동으로 작업을 실행한다.
 
-> **최종 업데이트:** 2026-11-26
+> **최종 업데이트:** 2026-11-28
 
 ---
 
@@ -12,6 +12,7 @@
 
 | 날짜 | 내용 |
 |------|------|
+| 2026-11-28 | [API 전환 1단계·`api-migration` 브랜치] 메리츠 Open API 클라이언트 `meritz_api.py` 추가 — HTS 화면 자동화를 REST 호출로 바꾸기 위한 해외주식 조회(잔고·외화예수금·주문가능금액·당일/기간 주문체결내역·현재가·장운영·영업일)와 주문(LOC/MOC/LOO/MOO/지정가/시장가 매수·매도, 취소). 앱키 하나 = 계좌 하나, mac_address 헤더 필수, rsp_cd로 성공 판정(조회 5766/5762/5820, 주문 0001), 토큰 무효 시 1회 재발급, 초당 한도(EGW00200) 재시도, 연속조회 키 원본 유지, 주문 시간초과는 재전송 안 함, 경고/보류(warn_cls_code≠0) 주문은 자동 재전송 안 하고 실패 처리, 기본 조회 전용(read_only). 연결 시험 `scripts/meritz_smoke_test.py`(조회만, 키·토큰·계좌번호 출력 안 함) |
 | 2026-11-26 | [보안] `/deploy` 배포 URL 검사 강화(`hts_agent._is_allowed_release_url`) — 예전엔 `github.com/yeomang` 앞부분만 봐서 `github.com/yeomangx/...` 같은 다른 계정·저장소 zip도 받아 코드를 바꿀 수 있었음. 이제 `https://github.com/Yeomang/mume-agent/releases/download/`로 시작하는 주소만 허용(https·github.com·기본 포트만, 사용자정보·쿼리·`..`·`%`·`//`·역슬래시 거부). 콘솔·Actions가 보내는 주소는 이것뿐이라 배포는 그대로 |
 | 2026-11-26 | 아침 체결 메시지: 브로커가 거부한 주문은 빼고 표시 (저녁에 거부 알림을 이미 보냈고, '미체결'로 보이면 헷갈림) |
 | 2026-11-26 | 저녁 작업 거부 주문 처리(`hts_orders_from_supabase.py`) — 주문내역 메시지와 콘솔 주문 상태 기록에서 거부된 주문을 뺌(접수조차 안 된 주문이 '실제 HTS 주문내역'에 섞여 새 주문과 헷갈림, 주문 상태엔 '주문됨'으로 잘못 기록), 거부 알림은 처음 보는 거부 주문만 보냄(`data/rejected_alerted.json`에 36시간 기록) — 2026-11-25 V4.0 리버스 매수가 수정 후 저녁 작업을 다시 돌렸을 때 앞서 거부된 $40.24 주문이 목록에 남고 거부 알림이 또 온 사례. 접수된 주문이 하나도 없으면 '(접수된 주문 없음)' 표시 |
@@ -171,6 +172,7 @@ mume-agent/
 ├── automation_target_store.py    # 자동화 대상 사용자/계좌 조회 (Supabase)
 ├── job_control.py                # 작업 PID 추적 (pids/ 디렉터리)
 ├── utils.py                      # 윈도우 관리, UI 컨트롤, 프로세스, 텔레그램, 거래일 판별
+├── meritz_api.py                 # 메리츠 Open API 클라이언트 (해외주식 조회·주문, HTS 대체용 — API 전환 작업 중)
 │
 ├── hts_agent.bat                 # 무한루프 래퍼 — 에이전트 종료 시 자동 재시작
 ├── main_morning.bat              # 아침 작업 직접 실행 bat
@@ -178,6 +180,7 @@ mume-agent/
 ├── main_aftermarket.bat          # 시간외 작업 직접 실행 bat
 ├── main_cancel_orders.bat        # 미체결 취소 직접 실행 bat
 ├── setup.bat                     # 원클릭 Windows 설치 스크립트
+├── scripts/meritz_smoke_test.py   # 메리츠 Open API 연결 시험 (조회 전용, .env의 MERITZ_APP_KEY/SECRET 사용)
 │
 ├── requirements.txt              # Python 패키지 의존성
 ├── .env.example                  # 환경 변수 예시
