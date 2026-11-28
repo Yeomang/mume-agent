@@ -72,12 +72,18 @@ def unfilled_tickers_dict(client: MeritzClient) -> dict:
 
 
 def place_orders(client: MeritzClient, selected_user, account_index, ticker: str, side: str, orders: list[dict],
-                 order_type_index: int | None = None, is_test_mode: bool = False) -> tuple[bool, str]:
+                 order_type_index: int | None = None, is_test_mode: bool = False,
+                 result: dict | None = None) -> tuple[bool, str]:
     """주문 목록을 API로 낸다. side "SELL"/"BUY".
     orders 의 각 항목은 HTS 함수와 같은 모양 {"quantity", "price", "order_type_index"(매도)}; 매수는 order_type_index 인자를 쓴다.
     테스트 모드면 보낼 내용만 로그로 남기고 주문하지 않는다.
+    result 를 주면 {"order_nos": 접수된 주문번호 목록, "uncertain": 응답이 없어 접수 여부를 모르는 주문이 있었는지}를 채운다
+    (uncertain 이면 호출부는 같은 주문을 다시 내면 안 된다).
     반환: (하나라도 접수됐는지 — 모두 실패면 False, 실패 내용 문자열)."""
     label = "매도" if side == "SELL" else "매수"
+    if result is not None:
+        result.setdefault("order_nos", [])
+        result.setdefault("uncertain", False)
     logging.info(f">>>>> [API] {ticker} {label} 주문 {len(orders)}건 시작{' (테스트 모드 — 주문 안 함)' if is_test_mode else ''} <<<<<")
     failed = []
     try:
@@ -104,12 +110,16 @@ def place_orders(client: MeritzClient, selected_user, account_index, ticker: str
             try:
                 order_no = client.place_order(side, ticker, vendor, otype, qty, float(price) if price is not None else None)
                 logging.info(f"[API] 주문 접수: {desc} → 주문번호 {order_no}")
+                if result is not None:
+                    result["order_nos"].append(order_no)
             except MeritzApiError as e:
                 logging.warning(f"[API] 주문 실패: {desc} — {e}")
                 failed.append({"quantity": qty, "price": o.get("price"), "reason": e.rsp_msg or str(e)})
             except Exception as e:
                 # 네트워크 오류 등 — 접수됐는지 알 수 없다. 재전송하지 않고 주문내역 확인을 요청한다.
                 logging.error(f"[API] 주문 결과 불확실: {desc} — {type(e).__name__}: {e}")
+                if result is not None:
+                    result["uncertain"] = True
                 failed.append({"quantity": qty, "price": o.get("price"),
                                "reason": f"응답 없음({type(e).__name__}) — 접수 여부 주문내역 확인 필요"})
 
@@ -205,3 +215,34 @@ def cancel_all_unfilled(client: MeritzClient, selected_user, account_index, is_t
     if failed:
         return False, f"{len(failed)}/{len(targets)}건 취소 실패: " + "; ".join(failed)[:500]
     return True, ""
+
+
+def cancel_orders(client: MeritzClient, order_nos) -> tuple[bool, str]:
+    """주어진 주문번호 가운데 아직 살아 있는(취소 가능 수량이 남은) 주문만 취소한다.
+    다른 주문(같은 작업이 낸 보충매수 등)은 건드리지 않는다 — HTS 일괄취소와 다른 점."""
+    wanted = {str(n) for n in order_nos if str(n)}
+    if not wanted:
+        return True, "취소할 주문 없음"
+    try:
+        rows = _live_orders(client.orders_today(fill="0"))
+    except Exception as e:
+        return False, f"당일 주문내역 조회 실패: {e}"
+    failed, done = [], 0
+    for r in rows:
+        if str(r.get("oder_no")) not in wanted or str(r.get("ovrs_stck_oder_stat_cls_code") or "0") != "0":
+            continue
+        qty = int(_num(r.get("oder_able_qty")))
+        if qty <= 0:
+            continue
+        cls = _ASPR_TO_CLS.get(str(r.get("aspr_type_code") or ""))
+        try:
+            if not cls:
+                raise MeritzApiError(f"알 수 없는 호가유형 {r.get('aspr_type_code')}")
+            client.cancel_order(str(r.get("oder_date")), str(r.get("oder_no")), cls, qty)
+            done += 1
+            logging.info(f"[API] 취소 접수: #{r.get('oder_no')} {qty}주")
+        except Exception as e:
+            failed.append(f"#{r.get('oder_no')} ({e})")
+    if failed:
+        return False, "취소 실패: " + "; ".join(failed)
+    return True, f"{done}건 취소"

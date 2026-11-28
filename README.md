@@ -12,6 +12,7 @@
 
 | 날짜 | 내용 |
 |------|------|
+| 2026-11-28 | [`api-migration`] 절세 매매 API(`hts_tax_trades`) — 앱키 있는 계좌는 체결·잔고 확인, 매도·재매수 주문, 덜 체결된 주문 취소를 API로. 취소는 이 절세 매매의 주문번호만(`api_orders.cancel_orders`) — HTS 일괄취소는 같은 시간외 작업의 다른 종목 주문까지 취소할 수 있었음. 응답 없는 주문은 다시 내지 않음(두 번 팔리거나 사지 않게). 이제 시간외 작업도 모든 계좌가 API면 HTS 로그인 생략. `place_orders`가 접수 주문번호·결과 불확실 여부를 돌려줌 |
 | 2026-11-28 | [`api-migration`] 실주문 시험 스크립트 `scripts/meritz_order_test.py` — 사람이 직접 실행, 주문마다 y 확인. 체결 안 될 가격의 1주 LOC 매수·지정가 매수·LOC 매도와 MOC 매수·MOC 매도를 넣고 접수·상태·취소까지 확인 (MOC 매수 접수 여부, 시간외 지정가 확인용) |
 | 2026-11-28 | [`api-migration`] 시간외·미체결 취소 작업 API — 앱키가 있는 계좌는 시간외 작업의 체결내역 조회(`save_executions_via_api`)와 거부 매도 재주문·보충매수를 API로, 미체결 일괄 취소는 당일 살아 있는 주문을 하나씩 API 취소(`api_orders.cancel_all_unfilled`, 원주문의 주문구분코드 그대로). 취소 작업은 모든 계좌가 API면 HTS 로그인 생략. 절세 매매는 아직 HTS라 시간외 작업의 HTS 로그인은 그대로 |
 | 2026-11-28 | [`api-migration`] 저녁 작업 API 주문(`api_orders.py`) — 앱키가 저장된 계좌는 잔고·예수금 조회(`save_balance_via_api`), 미체결 확인, 매도·매수 주문, 당일 주문내역 저장을 HTS 화면 대신 API로 (판단 로직·예수금 배분·텔레그램은 그대로, HTS 주문유형 번호 0/3/5 → 지정가/LOC/MOC). 사용자의 모든 계좌가 API면 HTS 로그인 생략, HTS 로그인이 실패해도 API 계좌는 진행. 테스트 모드는 보낼 주문을 로그로만 남김. 주문 응답이 없으면 재전송하지 않고 '접수 여부 확인 필요'로 알림, 당일 주문내역이 잘려 오면(연속조회 미지원) 미체결을 확인할 수 없다고 보고 그 계좌 주문 전체 스킵, 잔고 조회 실패 시 그 계좌 주문 스킵. 거부 알림에 브로커 거부 사유 표시. 실주문 시험은 아직 |
@@ -576,11 +577,11 @@ Supabase `user_accounts` 테이블에서 `is_automation_target=true`인 계좌�
 ```
 1. automation_target_store → 자동화 대상 조회
 2. 사용자별 루프:
-   a. hts_login() — HTS 로그인
+   a. hts_login() — HTS 로그인 ([api-migration] 모든 계좌가 Open API면 생략)
    b. 계좌별 루프:
       i.  체결내역 CSV 저장 + 전처리 ([api-migration] API 계좌는 api_collect.save_executions_via_api)
       ii. hts_orders_aftermarket() — 시간외 추가매수 주문 ([api-migration] API 계좌는 api_orders.place_orders)
-      iii. 절세 매매 (아직 HTS)
+      iii. 절세 매매 (run_tax_trades — [api-migration] API 계좌는 API, 덜 체결 주문은 그 주문번호만 취소)
    c. HTS 종료
 ```
 

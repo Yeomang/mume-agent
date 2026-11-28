@@ -14,6 +14,10 @@
 주문을 넣기 직전에 그 주문(날짜·매수/매도·수량·가격)을 tax_trades.orders에 적는다 — 기록이 안 되면 주문하지 않는다.
 아침 체결 반영은 이 기록(과 찾은 주문번호)으로 절세 매매 주문을 알아보고 뺀다.
 수량은 HTS 보유잔고([6104])의 전후 차이로, 체결가·주문번호는 주문체결내역([6114])에서 새로 생긴 주문으로 정한다.
+
+Open API 앱키가 있는 계좌(api_client)는 조회·주문·취소를 API로 한다 — 같은 CSV를 거쳐 판단 로직은 그대로.
+API는 응답 없는 주문을 다시 내지 않고(같은 주문이 두 번 나갈 수 있음), 덜 체결된 주문은 이 절세 매매의 주문번호만 취소한다
+(HTS는 계좌 미체결 일괄취소라 같은 시간외 작업의 다른 종목 주문까지 취소될 수 있었음).
 """
 import datetime as dt
 import logging
@@ -35,6 +39,8 @@ from order_execution_data_preprocessing import order_execution_data_preprocessin
 from hts_stock_balance_save_to_csv import save_data_stock_balance
 from stock_balance_data_preprocessing import stock_balance_data_preprocessing
 from supabase_client import get_supabase_client
+from api_collect import save_executions_via_api, save_balance_via_api
+from api_orders import place_orders as api_place_orders, cancel_orders as api_cancel_orders
 from automation_target_store import get_auth_user_ids
 from tax_trades_store import (
     fetch_reserved,
@@ -63,11 +69,14 @@ def _usd(v) -> str:
 # HTS 조회 (주문체결내역 / 보유잔고·예수금)
 # ─────────────────────────────────────
 
-def _load_executions(user, account_index, ymd):
-    """[6114] 주문체결내역을 새로 저장해 그날 전체 주문 DataFrame을 돌려준다. 실패하면 None."""
+def _load_executions(user, account_index, ymd, api_client=None):
+    """[6114] 주문체결내역(API 계좌는 API)을 새로 저장해 그날 전체 주문 DataFrame을 돌려준다. 실패하면 None."""
     try:
-        save_data_order_execution(user, account_index, ymd, ymd)
-        order_execution_data_preprocessing(user, account_index, ymd, ymd)
+        if api_client:
+            save_executions_via_api(api_client, user, account_index, ymd, ymd)
+        else:
+            save_data_order_execution(user, account_index, ymd, ymd)
+            order_execution_data_preprocessing(user, account_index, ymd, ymd)
     except Exception as e:
         logging.warning(f"[절세매매] 주문체결내역 저장 실패: {e}")
         return None
@@ -91,21 +100,24 @@ def _orders_of(df, ticker, side):
     return out
 
 
-def _load_balance(user, account_index):
-    """[6104] 보유잔고·예수금을 새로 저장해 ({종목: {"qty", "avg", "price"}}, USD 추정예수금)을 돌려준다.
+def _load_balance(user, account_index, api_client=None):
+    """[6104] 보유잔고·예수금(API 계좌는 API)을 새로 저장해 ({종목: {"qty", "avg", "price"}}, USD 추정예수금)을 돌려준다.
 
     저장에 실패하면(원본 CSV가 안 생김) (None, None) — 빈 잔고(0주)와 구분해야 수량 차이를 잘못 계산하지 않는다.
     예수금을 못 읽으면 예수금만 None.
     """
     raw = f"./data/stock_balance_raw/stock_balance_raw_{user}_{account_index}.csv"
     try:
-        if os.path.exists(raw):
-            os.remove(raw)
-        save_data_stock_balance(user, account_index)   # 외화예수금 CSV도 함께 저장됨
-        if not os.path.exists(raw):
-            logging.warning("[절세매매] 보유잔고 CSV가 저장되지 않았습니다.")
-            return None, None
-        stock_balance_data_preprocessing(user, account_index)
+        if api_client:
+            save_balance_via_api(api_client, user, account_index)   # 실패하면 예외 (예전 파일은 먼저 지움)
+        else:
+            if os.path.exists(raw):
+                os.remove(raw)
+            save_data_stock_balance(user, account_index)   # 외화예수금 CSV도 함께 저장됨
+            if not os.path.exists(raw):
+                logging.warning("[절세매매] 보유잔고 CSV가 저장되지 않았습니다.")
+                return None, None
+            stock_balance_data_preprocessing(user, account_index)
     except Exception as e:
         logging.warning(f"[절세매매] 보유잔고 저장 실패: {e}")
         return None, None
@@ -146,7 +158,7 @@ def _live_price(ticker, hts_price=None):
 # 주문 → 체결 확인
 # ─────────────────────────────────────
 
-def _wait_fills(user, account_index, ymd, ticker, side, before_keys, target_qty, seen):
+def _wait_fills(user, account_index, ymd, ticker, side, before_keys, target_qty, seen, api_client=None):
     """새로 생긴 우리 주문(before_keys에 없던 키)의 체결을 기다린다.
 
     seen: {주문키: (주문수량, 체결수량, 체결단가)} — 확인할 때마다 갱신 (취소되면 CSV에서 빠지므로 마지막 값을 보관).
@@ -155,7 +167,7 @@ def _wait_fills(user, account_index, ymd, ticker, side, before_keys, target_qty,
     filled = sum(v[1] for v in seen.values())
     for i in range(POLL_TIMES):
         time.sleep(POLL_INTERVAL_SEC)
-        df = _load_executions(user, account_index, ymd)
+        df = _load_executions(user, account_index, ymd, api_client)
         if df is None:
             continue
         for k, v in _orders_of(df, ticker, side).items():
@@ -168,6 +180,11 @@ def _wait_fills(user, account_index, ymd, ticker, side, before_keys, target_qty,
     return filled
 
 
+def _order_nos(seen) -> list[str]:
+    """seen 의 주문키('YYYYMMDD:주문번호') → 주문번호 목록."""
+    return [k.split(":", 1)[1] for k in seen if ":" in k]
+
+
 def _avg_price(seen) -> float | None:
     qty = sum(v[1] for v in seen.values())
     if not qty:
@@ -175,10 +192,24 @@ def _avg_price(seen) -> float | None:
     return sum(v[1] * v[2] for v in seen.values()) / qty
 
 
-def _cancel_open_orders(user, account_index, notes):
-    ok, err = hts_cancel_orders(user, account_index, False)
-    notes.append("덜 체결된 주문을 일괄 취소함" + ("" if ok else f" (취소 실패: {err})"))
+def _cancel_open_orders(user, account_index, notes, api_client=None, order_nos=()):
+    if api_client:
+        ok, err = api_cancel_orders(api_client, order_nos)
+        notes.append("덜 체결된 절세 매매 주문을 취소함" + ("" if ok else f" ({err})"))
+    else:
+        ok, err = hts_cancel_orders(user, account_index, False)
+        notes.append("덜 체결된 주문을 일괄 취소함" + ("" if ok else f" (취소 실패: {err})"))
     time.sleep(3)
+
+
+def _place(api_client, user, account_index, ticker, side, order, is_test_mode, result=None):
+    """주문 한 건 — API 계좌는 API, 아니면 HTS 화면. side '매도'/'매수', order 는 HTS 함수 모양."""
+    if api_client:
+        return api_place_orders(api_client, user, account_index, ticker, "SELL" if side == "매도" else "BUY",
+                                [order], None if side == "매도" else 0, is_test_mode, result)
+    if side == "매도":
+        return hts_order_sell(user, account_index, ticker, [order], is_test_mode)
+    return hts_order_buy(user, account_index, ticker, [order], 0, is_test_mode)
 
 
 class _Recorder:
@@ -202,8 +233,10 @@ class _Recorder:
 # 메인
 # ─────────────────────────────────────
 
-def run_tax_trades(selected_user, account_index, is_test_mode=False, trade_ymd=None, busy_tickers=None):
+def run_tax_trades(selected_user, account_index, is_test_mode=False, trade_ymd=None, busy_tickers=None, api_client=None):
     """이 계좌의 예약된 절세 매매를 실행한다.
+
+    - api_client: 그 계좌의 Open API 클라이언트 — 주면 조회·주문·취소를 HTS 화면 대신 API로
 
     - trade_ymd: 미국 거래일 'YYYYMMDD' (시간외 작업의 조회일, 기본 = 한국 어제)
     - busy_tickers: 이번 시간외 작업이 보충매수·재주문을 낸 종목 — 수량 계산이 섞이므로 그 종목은 다음 거래일로 미룬다
@@ -232,7 +265,7 @@ def run_tax_trades(selected_user, account_index, is_test_mode=False, trade_ymd=N
                 _tg(f"⏸ *[절세 매매] {row['stock_code']} 다음 거래일로 미룸*\n\n▶ 계좌: {label}\n"
                     f"▶ 이번 시간외 작업에서 이 종목에 보충 주문이 나가 수량 확인이 섞일 수 있어 오늘은 쉽니다. 예약은 그대로입니다.")
                 continue
-            _execute(sb, row, uids, selected_user, account_index, trade_ymd, label, is_test_mode)
+            _execute(sb, row, uids, selected_user, account_index, trade_ymd, label, is_test_mode, api_client)
         except Exception as e:
             # 실행중으로 남은 건은 아침 체결 반영이 체결내역으로 결과를 정리한다 (tax_trades_store.split_tax_rows)
             logging.error(f"[절세매매] #{row.get('id')} 실행 중 예외: {e}\n{traceback.format_exc()}")
@@ -264,7 +297,7 @@ def _expected_cycle_qty(sb, uids, user, account_index, ticker, comp, df, ymd):
     return base + net
 
 
-def _execute(sb, row, uids, user, account_index, ymd, label, is_test_mode):
+def _execute(sb, row, uids, user, account_index, ymd, label, is_test_mode, api_client=None):
     tid, ticker, qty = row["id"], row["stock_code"], int(row["qty"])
     cycle, comp = _cycle_info(sb, row["cycle_id"])
     seq = cycle.get("cycle_seq") if cycle else row["cycle_id"]
@@ -283,11 +316,11 @@ def _execute(sb, row, uids, user, account_index, ymd, label, is_test_mode):
         return skip("사이클이 진행중이 아닙니다.")
 
     # 지금 상태 (주문체결내역은 다시 저장 — 시간외 작업이 앞에서 낸 주문까지 포함되게)
-    snap = _load_executions(user, account_index, ymd)
+    snap = _load_executions(user, account_index, ymd, api_client)
     if snap is None:
         return postpone("주문체결내역을 읽지 못했습니다.")
     expected = _expected_cycle_qty(sb, uids, user, account_index, ticker, comp, snap, ymd)
-    bal0, deposit0 = _load_balance(user, account_index)
+    bal0, deposit0 = _load_balance(user, account_index, api_client)
     if bal0 is None:
         return postpone("보유잔고를 읽지 못했습니다.")
     held0 = _held(bal0, ticker)
@@ -313,8 +346,8 @@ def _execute(sb, row, uids, user, account_index, ymd, label, is_test_mode):
 
     if is_test_mode:
         logging.info(f"[절세매매][테스트] #{tid} {ticker} {sell_qty}주 매도 ${sell_price} → 같은 수량 매수 (주문 확인 창까지만)")
-        hts_order_sell(user, account_index, ticker, [{"quantity": sell_qty, "price": sell_price, "order_type_index": 0}], True)
-        hts_order_buy(user, account_index, ticker, [{"quantity": sell_qty, "price": round(price_now * BUY_PRICE_RATES[0], 2)}], 0, True)
+        _place(api_client, user, account_index, ticker, "매도", {"quantity": sell_qty, "price": sell_price, "order_type_index": 0}, True)
+        _place(api_client, user, account_index, ticker, "매수", {"quantity": sell_qty, "price": round(price_now * BUY_PRICE_RATES[0], 2)}, True)
         _tg(f"🧪 *{head} 테스트*\n\n▶ 계좌: {label}\n▶ {ticker} {sell_qty}주 매도 {_usd(sell_price)} → 다시 매수 (실제 주문 없음)")
         return
 
@@ -329,17 +362,24 @@ def _execute(sb, row, uids, user, account_index, ymd, label, is_test_mode):
     # ── 1) 매도 ──
     sell_before = set(_orders_of(snap, ticker, "매도"))
     sell_seen = {}
+    api_sell_nos = []   # API로 접수된 매도 주문번호 (덜 체결되면 이것만 취소)
     for attempt in (1, 2):   # 주문창 오류 등으로 안 들어갔으면 한 번 더
         if not rec.note("매도", sell_qty, sell_price):
             break
-        ok, err = hts_order_sell(user, account_index, ticker, [{"quantity": sell_qty, "price": sell_price, "order_type_index": 0}], False)
-        filled = _wait_fills(user, account_index, ymd, ticker, "매도", sell_before, sell_qty, sell_seen)
+        res = {}
+        ok, err = _place(api_client, user, account_index, ticker, "매도",
+                         {"quantity": sell_qty, "price": sell_price, "order_type_index": 0}, False, res)
+        api_sell_nos += res.get("order_nos", [])
+        filled = _wait_fills(user, account_index, ymd, ticker, "매도", sell_before, sell_qty, sell_seen, api_client)
         if ok or sell_seen:
             if filled < sell_qty:
-                _cancel_open_orders(user, account_index, notes)
+                _cancel_open_orders(user, account_index, notes, api_client, api_sell_nos + _order_nos(sell_seen))
             break
         notes.append(f"매도 주문 실패({attempt}회): {err}")
-    bal1, deposit1 = _load_balance(user, account_index)
+        if res.get("uncertain"):
+            notes.append("매도 주문 응답이 없어 다시 내지 않음 (두 번 팔리지 않게) — 아침 체결 반영 때 정리됩니다")
+            break
+    bal1, deposit1 = _load_balance(user, account_index, api_client)
     sold = (held0 - _held(bal1, ticker)) if bal1 is not None else sum(v[1] for v in sell_seen.values())
     sold = max(0, min(sold, sell_qty))
     if sold <= 0:
@@ -351,9 +391,10 @@ def _execute(sb, row, uids, user, account_index, ymd, label, is_test_mode):
     sell_avg = _avg_price(sell_seen) or sell_price
 
     # ── 2) 같은 세션에서 다시 사기 (+1% → +3% → +5%) ──
-    after_sell = _load_executions(user, account_index, ymd)
+    after_sell = _load_executions(user, account_index, ymd, api_client)
     buy_before = set(_orders_of(after_sell if after_sell is not None else snap, ticker, "매수"))
     buy_seen = {}
+    api_buy_nos = []   # API로 접수된 매수 주문번호
     bought, bal_now, deposit_now = 0, bal1, deposit1
     for step, rate in enumerate(BUY_PRICE_RATES):
         remaining = sold - bought
@@ -366,29 +407,36 @@ def _execute(sb, row, uids, user, account_index, ymd, label, is_test_mode):
             notes.append(f"예수금(${deposit_now:,.2f})으로 더 살 수 없음")
             break
         placed = False
+        uncertain = False
         for attempt in (1, 2):
             if not rec.note("매수", order_qty, limit):
                 break
-            ok, err = hts_order_buy(user, account_index, ticker, [{"quantity": order_qty, "price": limit}], 0, False)
+            res = {}
+            ok, err = _place(api_client, user, account_index, ticker, "매수", {"quantity": order_qty, "price": limit}, False, res)
+            api_buy_nos += res.get("order_nos", [])
             if ok:
                 placed = True
                 break
             notes.append(f"매수 주문 실패({_usd(limit)} × {order_qty}주): {err}")
+            if res.get("uncertain"):
+                uncertain = True
+                notes.append("매수 주문 응답이 없어 다시 내지 않음 (두 번 사지 않게)")
+                break
             if "부족" in str(err):
                 order_qty = int(order_qty * 0.95)   # 주문가능금액이 예수금 표시보다 적은 경우
                 if order_qty < 1:
                     break
-        if placed or buy_seen:
-            target = sum(v[1] for v in buy_seen.values()) + (order_qty if placed else 0)
-            got = _wait_fills(user, account_index, ymd, ticker, "매수", buy_before, target, buy_seen)
+        if placed or buy_seen or uncertain:
+            target = sum(v[1] for v in buy_seen.values()) + (order_qty if (placed or uncertain) else 0)
+            got = _wait_fills(user, account_index, ymd, ticker, "매수", buy_before, target, buy_seen, api_client)
             if got < target:
-                _cancel_open_orders(user, account_index, notes)
-        bal_now, deposit_now = _load_balance(user, account_index)
+                _cancel_open_orders(user, account_index, notes, api_client, api_buy_nos + _order_nos(buy_seen))
+        bal_now, deposit_now = _load_balance(user, account_index, api_client)
         bought = (_held(bal_now, ticker) - _held(bal1, ticker)) if (bal_now is not None and bal1 is not None) \
             else sum(v[1] for v in buy_seen.values())
         bought = max(0, min(bought, sold))
-        if not placed and not buy_seen:
-            break   # 주문 자체가 안 들어가는 상황 — 단계를 올려도 같음
+        if (not placed and not buy_seen) or uncertain:
+            break   # 주문 자체가 안 들어가는 상황(단계를 올려도 같음), 또는 응답 없는 주문이 있어 더 내면 위험
 
     buy_avg = _avg_price(buy_seen) or (bought and round(price_now * BUY_PRICE_RATES[0], 2)) or 0
     left = sold - bought

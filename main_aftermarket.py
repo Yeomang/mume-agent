@@ -112,18 +112,26 @@ def run_aftermarket_job(is_test_mode: bool = False, manual: bool = False):
             continue
 
         set_log_context(job="aftermarket", user=user)
-        login_ok = hts_login(exe_path, user)
-        if not login_ok:
-            logging.error(f"[{user}] HTS 로그인 실패 — 해당 사용자의 모든 작업을 건너뜁니다.")
-            kill_window_by_title(hts_window_name)
-            continue
+        # Open API 앱키가 있는 계좌는 HTS 없이 API로 (모든 계좌가 API면 HTS 로그인 생략)
+        api_clients = {item["account"]: get_api_client(user, item["account"], read_only=is_test_mode)
+                       for item in account_items}
+        need_hts = any(c is None for c in api_clients.values())
+        login_ok = False
+        if need_hts:
+            login_ok = hts_login(exe_path, user)
+            if not login_ok:
+                logging.error(f"[{user}] HTS 로그인 실패 — 이 사용자의 HTS 계좌 작업을 건너뜁니다 (API 계좌는 진행).")
+                kill_window_by_title(hts_window_name)
+        else:
+            logging.info(f"[{user}] 모든 계좌가 Open API — HTS 로그인 생략")
 
         for item in account_items:
             account_index = item["account"]
             cycles = item.get("cycles")
             set_log_context(job="aftermarket", user=user, account=account_index)
-            # Open API 앱키가 있는 계좌는 체결내역 조회·보충 주문을 API로 (절세 매매는 아직 HTS)
-            api_client = get_api_client(user, account_index, read_only=is_test_mode)
+            api_client = api_clients[account_index]
+            if not api_client and not login_ok:
+                continue
             both = bool(inquiry_start_date and inquiry_end_date)
 
             if api_client:
@@ -154,11 +162,12 @@ def run_aftermarket_job(is_test_mode: bool = False, manual: bool = False):
                 try:
                     run_tax_trades(user, account_index, is_test_mode,
                                    trade_ymd=inquiry_end_date if inquiry_start_date == inquiry_end_date else None,
-                                   busy_tickers=placed or set())
+                                   busy_tickers=placed or set(), api_client=api_client)
                 except Exception:
                     logging.error(f"[절세매매] {user}/{account_index} 실행 실패\n{traceback.format_exc()}")
 
-        kill_window_by_title(hts_window_name)
+        if need_hts:
+            kill_window_by_title(hts_window_name)
     set_log_context()
 
 
