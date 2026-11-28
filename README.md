@@ -12,6 +12,7 @@
 
 | 날짜 | 내용 |
 |------|------|
+| 2026-11-28 | [`api-migration`] `meritz_api`: 현재가·장운영 조회가 성공 코드를 `0000`으로 돌려줘 실패로 잘못 판정되던 것 수정 (실계좌 연결 시험에서 확인) |
 | 2026-11-28 | [API 전환 1단계·`api-migration` 브랜치] 메리츠 Open API 클라이언트 `meritz_api.py` 추가 — HTS 화면 자동화를 REST 호출로 바꾸기 위한 해외주식 조회(잔고·외화예수금·주문가능금액·당일/기간 주문체결내역·현재가·장운영·영업일)와 주문(LOC/MOC/LOO/MOO/지정가/시장가 매수·매도, 취소). 앱키 하나 = 계좌 하나, mac_address 헤더 필수, rsp_cd로 성공 판정(조회 5766/5762/5820, 주문 0001), 토큰 무효 시 1회 재발급, 초당 한도(EGW00200) 재시도, 연속조회 키 원본 유지, 주문 시간초과는 재전송 안 함, 경고/보류(warn_cls_code≠0) 주문은 자동 재전송 안 하고 실패 처리, 기본 조회 전용(read_only). 연결 시험 `scripts/meritz_smoke_test.py`(조회만, 키·토큰·계좌번호 출력 안 함) |
 | 2026-11-26 | [보안] `/deploy` 배포 URL 검사 강화(`hts_agent._is_allowed_release_url`) — 예전엔 `github.com/yeomang` 앞부분만 봐서 `github.com/yeomangx/...` 같은 다른 계정·저장소 zip도 받아 코드를 바꿀 수 있었음. 이제 `https://github.com/Yeomang/mume-agent/releases/download/`로 시작하는 주소만 허용(https·github.com·기본 포트만, 사용자정보·쿼리·`..`·`%`·`//`·역슬래시 거부). 콘솔·Actions가 보내는 주소는 이것뿐이라 배포는 그대로 |
 | 2026-11-26 | 아침 체결 메시지: 브로커가 거부한 주문은 빼고 표시 (저녁에 거부 알림을 이미 보냈고, '미체결'로 보이면 헷갈림) |

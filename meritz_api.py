@@ -33,7 +33,7 @@ RSP_QUERY_DONE = "5766"
 RSP_QUERY_MORE = "5762"
 RSP_QUERY_EMPTY = "5820"
 RSP_ORDER_OK = "0001"
-RSP_PLAIN_OK = "0000"   # 애프터장 현재가 등 일부 조회
+RSP_PLAIN_OK = "0000"   # 현재가·장운영 등 일부 조회 (실서버 확인 2026-11-28)
 
 TOKEN_DEAD = {"EGW00121", "EGW00123"}
 RATE_LIMITED = "EGW00200"
@@ -200,7 +200,7 @@ class MeritzClient:
 
     def _query(self, path: str, params: dict | None = None, ok_codes: set[str] | None = None) -> list | dict:
         """조회 한 번. 자료 없음(5820)이면 빈 리스트."""
-        codes = ok_codes or {RSP_QUERY_DONE, RSP_QUERY_MORE, RSP_QUERY_EMPTY}
+        codes = ok_codes or {RSP_QUERY_DONE, RSP_QUERY_MORE, RSP_QUERY_EMPTY, RSP_PLAIN_OK}
         data = self._call("GET", path, params=params, ok_codes=codes)
         if str(data.get("rsp_cd")) == RSP_QUERY_EMPTY:
             return []
