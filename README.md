@@ -12,6 +12,7 @@
 
 | 날짜 | 내용 |
 |------|------|
+| 2026-11-28 | [`api-migration`] Linux 준비 — `requirements.txt`의 `pywin32`·`pywinauto`에 Windows 전용 표시(`sys_platform == "win32"`, Windows 설치는 그대로), Ubuntu 서버 기본 세팅 `scripts/linux_setup.sh`(자동 보안 업데이트·Asia/Seoul·방화벽 SSH만·mume 사용자·가상환경, 여러 번 실행 가능, 앱키는 넣지 않음) |
 | 2026-11-28 | [`api-migration`] 콘솔 웹 앱키 등록용 엔드포인트 — `GET /api-key/public-key`(이 서버 전용 RSA-OAEP 공개키, 개인키는 Credential Manager — 못 쓰면 `data/.api_key_rsa.pem` 권한 600), `GET /api-key/status`, `POST /api-key/verify`(풀어서 조회만, 콘솔 기록 잔고와 비교), `POST /api-key/save`(같은 암호문 재확인 후 저장), `POST /api-key/delete`. 암호문 안의 사용자·계좌가 요청과 다르거나 10분 지나면 거부(`api_key_crypto.py`). `requirements.txt`에 `cryptography` |
 | 2026-11-28 | [`api-migration`] 일별 계좌수익률 API(`api_collect.save_daily_return_via_api`) — HTS [2363] CSV와 같은 모양으로 저장해 기존 `sync_daily_return_to_db`로 올림. 오늘 계좌평가액 = 자산평가 `aset_vltn_amt`, 마지막 저장일 뒤 빈 날(작업 안 도는 일·월)은 직전 값(콘솔 총자산이 날짜별 전 계좌 합이라 한 계좌만 비면 그날이 꺼져 보임, 14일 넘게 비면 오늘만), 입출금은 거래내역 실제 날짜로(입금·출금 적요 중 배당·세금·이자·이용료·환전 제외 — 2026년 HTS 입출금 3건과 원 단위 일치), 매매금액은 그날 주문 체결금액 × 지금 환율(근사). 실패해도 체결 반영은 계속. 이제 아침 작업도 모든 계좌가 API면 HTS 로그인 생략 → API 계좌는 네 작업 모두 HTS 없이 동작. 거래내역 '자료 없음' 5822 처리, 토큰 발급 연결 실패 시 5초 뒤 1회 재시도 |
 | 2026-11-28 | [`api-migration`] 절세 매매 API(`hts_tax_trades`) — 앱키 있는 계좌는 체결·잔고 확인, 매도·재매수 주문, 덜 체결된 주문 취소를 API로. 취소는 이 절세 매매의 주문번호만(`api_orders.cancel_orders`) — HTS 일괄취소는 같은 시간외 작업의 다른 종목 주문까지 취소할 수 있었음. 응답 없는 주문은 다시 내지 않음(두 번 팔리거나 사지 않게). 이제 시간외 작업도 모든 계좌가 API면 HTS 로그인 생략. `place_orders`가 접수 주문번호·결과 불확실 여부를 돌려줌 |
@@ -196,6 +197,7 @@ mume-agent/
 ├── scripts/meritz_smoke_test.py   # 메리츠 Open API 연결 시험 (조회 전용, .env의 MERITZ_APP_KEY/SECRET 사용)
 ├── scripts/meritz_set_key.py      # 서버에서 계좌별 Open API 앱키를 Credential Manager에 등록·삭제
 ├── scripts/meritz_order_test.py   # Open API 실주문 시험 (사람이 실행, 1주·체결 안 될 가격, 접수→취소 확인)
+├── scripts/linux_setup.sh         # Ubuntu 서버 기본 세팅 (방화벽 SSH만, 가상환경·의존성) — Linux 전환 준비
 │
 ├── requirements.txt              # Python 패키지 의존성
 ├── .env.example                  # 환경 변수 예시

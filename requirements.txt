@@ -7,8 +7,8 @@ pandas>=2.2.0
 numpy>=2.2.0
 
 # Windows Automation
-pywin32>=308
-pywinauto>=0.6.8
+pywin32>=308; sys_platform == "win32"
+pywinauto>=0.6.8; sys_platform == "win32"
 
 # Environment & Secrets
 python-dotenv>=1.0.0
