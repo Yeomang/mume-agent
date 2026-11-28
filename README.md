@@ -12,6 +12,7 @@
 
 | 날짜 | 내용 |
 |------|------|
+| 2026-11-28 | [`api-migration`] 아침 작업 API 수집(`api_collect.py`) — Open API 앱키가 저장된 계좌는 체결내역·보유잔고·외화예수금을 HTS 화면 대신 API로 받아 HTS 경로와 같은 CSV(`all_order_execution_processed`·`stock_balance_processed`·`foreign_deposit_raw`)로 저장, 뒤의 Supabase 동기화는 그대로. 앱키는 계좌별로 Credential Manager(`secrets_manager.set_api_credentials`, 등록 `scripts/meritz_set_key.py`)에, 개발용 `.env`는 `MERITZ_ACCOUNT=사용자:계좌순번`이 맞을 때만 사용. 앱키 없는 계좌는 기존 HTS 그대로. 일별 계좌수익률은 아직 HTS. 실계좌로 11/27 체결·잔고 8개 컬럼·추정예수금·기준환율이 HTS가 넣은 Supabase 값과 같음을 확인 |
 | 2026-11-28 | [`api-migration`] `meritz_convert.py` 추가 — API 기간 주문체결내역·잔고를 HTS CSV 전처리 결과와 같은 컬럼의 DataFrame으로 변환(정정·취소 제거 규칙 동일, 거부는 `주문상태`='거부'), 기존 Supabase 동기화 코드를 그대로 쓰기 위함. 실계좌 11월 체결 76건·보유수량·평단이 Supabase 기록과 모두 일치함을 확인 |
 | 2026-11-28 | [`api-migration`] `meritz_api`: 현재가·장운영 조회가 성공 코드를 `0000`으로 돌려줘 실패로 잘못 판정되던 것 수정 (실계좌 연결 시험에서 확인) |
 | 2026-11-28 | [API 전환 1단계·`api-migration` 브랜치] 메리츠 Open API 클라이언트 `meritz_api.py` 추가 — HTS 화면 자동화를 REST 호출로 바꾸기 위한 해외주식 조회(잔고·외화예수금·주문가능금액·당일/기간 주문체결내역·현재가·장운영·영업일)와 주문(LOC/MOC/LOO/MOO/지정가/시장가 매수·매도, 취소). 앱키 하나 = 계좌 하나, mac_address 헤더 필수, rsp_cd로 성공 판정(조회 5766/5762/5820, 주문 0001), 토큰 무효 시 1회 재발급, 초당 한도(EGW00200) 재시도, 연속조회 키 원본 유지, 주문 시간초과는 재전송 안 함, 경고/보류(warn_cls_code≠0) 주문은 자동 재전송 안 하고 실패 처리, 기본 조회 전용(read_only). 연결 시험 `scripts/meritz_smoke_test.py`(조회만, 키·토큰·계좌번호 출력 안 함) |
@@ -169,13 +170,14 @@ mume-agent/
 ├── daily_return_update_supabase.py       # 일별 계좌수익률 CSV → Supabase 동기화 + 콘솔 재계산 트리거
 │
 ├── config.py                     # 환경 변수 로드 + DB 설정 병합
-├── secrets_manager.py            # Windows Credential Manager 래퍼 (비밀번호 관리)
+├── secrets_manager.py            # Windows Credential Manager 래퍼 (비밀번호·Open API 앱키 관리)
 ├── supabase_client.py            # Supabase 클라이언트 싱글톤 + 페이지네이션
 ├── automation_target_store.py    # 자동화 대상 사용자/계좌 조회 (Supabase)
 ├── job_control.py                # 작업 PID 추적 (pids/ 디렉터리)
 ├── utils.py                      # 윈도우 관리, UI 컨트롤, 프로세스, 텔레그램, 거래일 판별
 ├── meritz_api.py                 # 메리츠 Open API 클라이언트 (해외주식 조회·주문, HTS 대체용 — API 전환 작업 중)
 ├── meritz_convert.py             # 메리츠 API 응답 → HTS CSV 전처리 결과와 같은 DataFrame (체결내역·잔고)
+├── api_collect.py                # 아침 작업 API 수집 — 앱키 있는 계좌의 체결·잔고·예수금을 HTS 경로와 같은 CSV로 저장
 │
 ├── hts_agent.bat                 # 무한루프 래퍼 — 에이전트 종료 시 자동 재시작
 ├── main_morning.bat              # 아침 작업 직접 실행 bat
@@ -184,6 +186,7 @@ mume-agent/
 ├── main_cancel_orders.bat        # 미체결 취소 직접 실행 bat
 ├── setup.bat                     # 원클릭 Windows 설치 스크립트
 ├── scripts/meritz_smoke_test.py   # 메리츠 Open API 연결 시험 (조회 전용, .env의 MERITZ_APP_KEY/SECRET 사용)
+├── scripts/meritz_set_key.py      # 서버에서 계좌별 Open API 앱키를 Credential Manager에 등록·삭제
 │
 ├── requirements.txt              # Python 패키지 의존성
 ├── .env.example                  # 환경 변수 예시
@@ -457,7 +460,13 @@ get_cert_password(user="홍길동")  # → "****"
 # 계좌 비밀번호 (같은 사용자의 모든 계좌에 공통 적용)
 set_account_password(user="홍길동", password="****")
 get_account_password(user="홍길동")
+
+# 메리츠 Open API 앱키·시크릿 (계좌별 — 앱키 하나 = 계좌 하나, 서비스명 mume_meritz_api, 이름 "사용자:계좌순번")
+set_api_credentials(user="홍길동", account_index=3, app_key="****", app_secret="****")
+get_api_credentials(user="홍길동", account_index=3)  # → (app_key, app_secret) 또는 None
 ```
+
+서버에서 앱키 등록: `python scripts/meritz_set_key.py 홍길동 3` (화면에 안 보이게 입력 → 잔고 조회로 계좌 확인 → 저장). 앱키는 콘솔·DB로 보내지 않는다.
 
 #### automation_target_store.py — 자동화 대상 관리
 
@@ -530,6 +539,8 @@ Supabase `user_accounts` 테이블에서 `is_automation_target=true`인 계좌�
       i.  [6114] 체결내역 CSV 저장 (지정 기간 또는 기본 기간)
       ii. 체결내역 CSV 전처리 (이중 헤더 정규화, 중복 제거)
       iii. [6104] 보유잔고 CSV 저장 → 전처리
+          ※ [api-migration] Open API 앱키가 저장된 계좌는 i~iii 대신 api_collect.collect_account_via_api()
+            — API로 받아 같은 경로·같은 모양의 CSV를 저장 (외화예수금 CSV 포함)
       iv. 외화예수금 + 보유잔고 → Supabase 동기화
       v.  [2363] 일별 계좌수익률 CSV 저장 → Supabase 동기화
       vi. order_execution_update_supabase() — 체결 데이터 cycle_trades INSERT
@@ -540,6 +551,17 @@ Supabase `user_accounts` 테이블에서 `is_automation_target=true`인 계좌�
 3. 2주 이상 된 order_status 레코드 자동 정리 (수동 실행 시 스킵)
 4. 실패한 계좌가 있으면 텔레그램(체결 알림 봇)으로 알리고 작업을 오류로 종료 (콘솔에 '오류' 표시)
 ```
+
+### API 전환 메모 (`api-migration` 브랜치, 실계좌로 확인한 것)
+
+- **체결·잔고·예수금**: API 결과가 HTS CSV 전처리 결과와 같음 (11월 체결 76건, 잔고 8개 컬럼, 추정예수금·기준환율).
+- **일별 계좌수익률(아직 HTS)** — API로 옮길 때 쓸 대응:
+  - 계좌평가액 = `/accounts/v1/me/valuation`의 `aset_vltn_amt` (조회 시점 값, HTS 당일 행과 원 단위까지 같음)
+  - 입출금액 = `/accounts/v1/me/transactions` 중 입금·출금 적요(예: 007310 외화대체입금 +, 007320 외화대체출금 −, 102020 전자계좌출금 −)의 `tr_amt`, 날짜는 `tr_date` — 2026년 HTS 입출금 3건과 같음. 배당·이용료·세금환급·환전·RP(슈퍼365)는 입출금 아님
+  - 매매금액 = 그날 주문의 체결금액 합 × 그날 환율 (거래내역 `tr_date`는 결제일이라 HTS 날짜와 다름, 화면 표시용 값이라 근사로 충분)
+  - HTS는 주말 포함 모든 날짜 행을 주지만 API는 조회한 날 값만 있음 → 빈 날 처리 방식을 정해야 함
+- **SOXL 거래소**: 아멕스 (주문·잔고 `0066`, 시세 `AX`).
+- **브로커 가격 제한**: 거부 사유 `LimitPrice {40.24 > 40.01% Limit 30.00% thru nbbo}` — 지정가가 매도호가보다 30% 넘게 높으면 거부로 보임.
 
 ### 시간외 작업 (Aftermarket Job)
 
@@ -687,6 +709,11 @@ HTS_WINDOW_NAME=iMeritz
 TELEGRAM_BOT_TOKEN_ORDER=
 TELEGRAM_BOT_TOKEN_EXECUTION=
 TELEGRAM_CHAT_ID=
+
+# [api-migration] 메리츠 Open API — 개발·시험용 (운영 서버는 Credential Manager에 계좌별 저장)
+MERITZ_APP_KEY=
+MERITZ_APP_SECRET=
+MERITZ_ACCOUNT=홍길동:3   # 이 앱키의 계좌 (사용자:계좌순번) — 맞는 계좌에만 쓰임
 ```
 
 텔레그램 토큰, HTS 경로 등 운영 설정은 `.env`가 없어도 Supabase `agent_settings` 테이블에서 자동 로드된다.

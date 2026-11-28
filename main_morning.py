@@ -44,6 +44,7 @@ from utils import kill_window_by_title, to_yyyymmdd, block_input, send_telegram_
 from job_control import register_job_pid, unregister_job_pid
 from automation_target_store import load_automation_target, get_auth_user_ids
 from config import Config
+from api_collect import get_api_client, collect_account_via_api
 
 
 def run_morning_job(is_test_mode: bool = False, manual: bool = False):
@@ -164,7 +165,14 @@ def run_morning_job(is_test_mode: bool = False, manual: bool = False):
 
 def _run_account(user, account_index, cycles, is_test_mode, inquiry_start_date, inquiry_end_date):
     """계좌 하나의 아침 작업: 체결내역 → 보유잔고·예수금 → 일별 계좌수익률 → 체결내역 Supabase 동기화."""
-    if inquiry_start_date and inquiry_end_date:
+    api_client = get_api_client(user, account_index)
+    if api_client:
+        # Open API 앱키가 있는 계좌 — 체결내역·보유잔고·외화예수금을 HTS 화면 대신 API로 받아 같은 CSV로 저장
+        logging.info(f"[{user}/{account_index}번] Open API로 체결내역·잔고 수집")
+        both = bool(inquiry_start_date and inquiry_end_date)   # 한쪽만 오면 HTS 경로처럼 어제로 (동기화가 읽을 파일 이름과 맞춤)
+        collect_account_via_api(api_client, user, account_index,
+                                inquiry_start_date if both else None, inquiry_end_date if both else None)
+    elif inquiry_start_date and inquiry_end_date:
         save_data_order_execution(user, account_index, inquiry_start_date, inquiry_end_date)
         order_execution_data_preprocessing(user, account_index, inquiry_start_date, inquiry_end_date)
     else:
@@ -172,8 +180,9 @@ def _run_account(user, account_index, cycles, is_test_mode, inquiry_start_date, 
         order_execution_data_preprocessing(user, account_index)
 
     # HTS에서 해외주식 보유잔고 데이터 csv로 저장 (계좌 레벨)
-    save_data_stock_balance(user, account_index)
-    stock_balance_data_preprocessing(user, account_index)
+    if not api_client:
+        save_data_stock_balance(user, account_index)
+        stock_balance_data_preprocessing(user, account_index)
 
     # 외화예수금 + 보유잔고를 Supabase에 동기화
     from main_evening import _sync_cash_balance_to_db, _sync_stock_balance_to_db

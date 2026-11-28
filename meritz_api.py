@@ -256,7 +256,18 @@ class MeritzClient:
         rows = self._query("/accounts/v1/me/overseas/currencies")
         rows = rows if isinstance(rows, list) else [rows]
         return [{"currency": r.get("crcd") or "", "deposit": _num(r.get("frcr_amt")),
-                 "est_deposit": _num(r.get("estm_frcr_amt"))} for r in rows]
+                 "est_deposit": _num(r.get("estm_frcr_amt")), "exchange_rate": _num(r.get("vltn_exrt")),
+                 "krw_value": _num(r.get("excl_wncr_vltn_amt"))} for r in rows]
+
+    def valuation(self) -> dict:
+        """계좌 자산평가 요약 (원화). aset_vltn_amt 총자산, tfam 원화예수금, frcr_tfam 외화예수금 원화환산 등."""
+        d = self._query("/accounts/v1/me/valuation")
+        return d if isinstance(d, dict) else {}
+
+    def transactions(self, start_yyyymmdd: str, end_yyyymmdd: str, max_pages: int = 300) -> list[dict]:
+        """계좌 거래내역(입출금·매매·환전 등) 원본 행, 과거순. 한 페이지 10건이라 페이지 한도를 넉넉히."""
+        return self._query_all("/accounts/v1/me/transactions",
+                               {"from": start_yyyymmdd, "to": end_yyyymmdd, "sort": "ASC"}, max_pages=max_pages)
 
     def orderable_amount(self, currency: str = "USD") -> float | None:
         """주문가능금액(주문통화). 해당 통화 행이 없으면 None."""
