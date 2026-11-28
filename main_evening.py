@@ -42,6 +42,7 @@ from utils import kill_window_by_title
 from job_control import register_job_pid, unregister_job_pid
 from automation_target_store import load_automation_target
 from config import Config
+from api_collect import get_api_client, save_balance_via_api
 
 
 def _estimate_total_buy_amount(user: str, account_index: int) -> tuple[float, float]:
@@ -338,21 +339,42 @@ def run_evening_job(is_test_mode: bool = False, manual: bool = False):
             continue
 
         set_log_context(job="evening", user=user)
-        login_ok = hts_login(exe_path, user)
-        if not login_ok:
-            logging.error(f"[{user}] HTS 로그인 실패 — 해당 사용자의 모든 작업을 건너뜁니다.")
-            kill_window_by_title(hts_window_name)
-            continue
+        # Open API 앱키가 있는 계좌는 HTS 없이 API로 잔고 조회·주문 (테스트 모드면 조회 전용 클라이언트)
+        api_clients = {item["account"]: get_api_client(user, item["account"], read_only=is_test_mode)
+                       for item in account_items}
+        need_hts = any(c is None for c in api_clients.values())
+        login_ok = False
+        if need_hts:
+            login_ok = hts_login(exe_path, user)
+            if not login_ok:
+                logging.error(f"[{user}] HTS 로그인 실패 — 이 사용자의 HTS 계좌 작업을 건너뜁니다 (API 계좌는 진행).")
+                kill_window_by_title(hts_window_name)
+        else:
+            logging.info(f"[{user}] 모든 계좌가 Open API — HTS 로그인 생략")
 
         for item in account_items:
             account_index = item["account"]
             cycles = item.get("cycles")
+            api_client = api_clients[account_index]
 
             set_log_context(job="evening", user=user, account=account_index)
 
-            # HTS에서 해외주식 보유잔고 데이터 csv로 저장 (계좌 레벨)
-            save_data_stock_balance(user, account_index)
-            stock_balance_data_preprocessing(user, account_index)
+            if api_client:
+                # 해외주식 보유잔고·외화예수금을 API로 받아 HTS와 같은 CSV로 저장 (실패하면 묵은 잔고로 주문하지 않게 건너뜀)
+                try:
+                    save_balance_via_api(api_client, user, account_index)
+                except Exception as e:
+                    logging.error(f"[{user}/{account_index}번] API 잔고 조회 실패 — 이 계좌 주문을 건너뜁니다: {type(e).__name__}: {e}")
+                    send_telegram_message(Config.TELEGRAM_BOT_TOKEN_ORDER, Config.TELEGRAM_CHAT_ID,
+                                          f"🚨 *[{user} | {account_index}번 계좌] API 잔고 조회 실패*\n\n"
+                                          f"사유: {type(e).__name__}: {e}\n▶ 이 계좌의 오늘 주문을 건너뜁니다.")
+                    continue
+            elif not login_ok:
+                continue
+            else:
+                # HTS에서 해외주식 보유잔고 데이터 csv로 저장 (계좌 레벨)
+                save_data_stock_balance(user, account_index)
+                stock_balance_data_preprocessing(user, account_index)
 
             # 외화예수금 + 보유잔고를 Supabase에 동기화
             _sync_cash_balance_to_db(user, account_index)
@@ -369,9 +391,11 @@ def run_evening_job(is_test_mode: bool = False, manual: bool = False):
                 is_test_mode,
                 cycles,
                 usd_deposit=usd_deposit,
+                api_client=api_client,
             )
 
-        kill_window_by_title(hts_window_name)
+        if need_hts:
+            kill_window_by_title(hts_window_name)
     set_log_context()
 
 

@@ -20,6 +20,8 @@ import yfinance as yf
 from hts_orders_history_save_to_csv import save_orders_history, get_unfilled_tickers_dict
 from order_history_data_preprocessing import order_history_data_preprocessing
 from tax_trades_store import has_tax_trade, avg_and_pnl_text
+from api_orders import (unfilled_tickers_dict as api_unfilled_tickers_dict, place_orders as api_place_orders,
+                        save_order_history as api_save_order_history)
 import datetime as _dt
 from datetime import timezone as _tz, timedelta as _td
 import json
@@ -495,9 +497,12 @@ def hts_orders_from_supabase(
     is_test_mode,
     cycles=None,
     usd_deposit=None,
+    api_client=None,
 ):
     """
     Supabase에서 주문 데이터를 가져와 HTS 매도/매수 주문 실행.
+    - api_client: 그 계좌의 Open API 클라이언트(api_collect.get_api_client). 주면 미체결 조회·주문·주문내역을
+      HTS 화면 대신 API로 한다 (판단 로직·텔레그램은 같음).
     - cycles: 실행할 사이클 번호 리스트 (None이면 해당 계좌의 모든 활성 사이클 실행)
     - usd_deposit: 주문 전 USD 예수금. 주면 계좌 안 모든 사이클의 본 매수 금액을 먼저 떼어 두고,
       하락대비추가매수는 남는 돈 안에서만 낸다 (앞 사이클의 하락대비추가매수가 뒤 사이클 본 주문 자리를 먹지 않게).
@@ -541,7 +546,8 @@ def hts_orders_from_supabase(
     _unfilled_check_failed = False
     if not is_test_mode:
         try:
-            _unfilled_dict = get_unfilled_tickers_dict(selected_user, account_index)
+            _unfilled_dict = (api_unfilled_tickers_dict(api_client) if api_client
+                              else get_unfilled_tickers_dict(selected_user, account_index))
             logging.info(f"[중복방지] 미체결 조회 완료: {list(_unfilled_dict.keys())}")
         except Exception as e:
             _unfilled_check_failed = True
@@ -814,7 +820,11 @@ def hts_orders_from_supabase(
                     skip_buy = True
 
         if sell_orders and not skip_sell:
-            sell_success, sell_err = hts_order_sell(selected_user, account_index, ticker, sell_orders, is_test_mode)
+            if api_client:
+                sell_success, sell_err = api_place_orders(api_client, selected_user, account_index, ticker, "SELL",
+                                                          sell_orders, None, is_test_mode)
+            else:
+                sell_success, sell_err = hts_order_sell(selected_user, account_index, ticker, sell_orders, is_test_mode)
             # order_status 기록은 CSV 저장 후 실제 HTS 주문내역 기반으로 수행
         elif skip_sell:
             logging.info(">>>>> 매도 주문은 이미 존재하므로 스킵합니다. <<<<<")
@@ -841,7 +851,11 @@ def hts_orders_from_supabase(
             _cash_left -= _order_amount(buy_orders)
 
         if buy_orders and not skip_buy:
-            buy_success, buy_err = hts_order_buy(selected_user, account_index, ticker, buy_orders, order_type_index, is_test_mode)
+            if api_client:
+                buy_success, buy_err = api_place_orders(api_client, selected_user, account_index, ticker, "BUY",
+                                                        buy_orders, order_type_index, is_test_mode)
+            else:
+                buy_success, buy_err = hts_order_buy(selected_user, account_index, ticker, buy_orders, order_type_index, is_test_mode)
             # order_status 기록은 CSV 저장 후 실제 HTS 주문내역 기반으로 수행
         elif skip_buy:
             logging.info(">>>>> 매수 주문은 이미 존재하므로 스킵합니다. <<<<<")
@@ -878,8 +892,17 @@ def hts_orders_from_supabase(
                 )
 
         if not is_test_mode:
-            save_orders_history(selected_user, account_index)
-            order_history_data_preprocessing(selected_user, account_index)
+            if api_client:
+                try:
+                    api_save_order_history(api_client, selected_user, account_index)
+                except Exception as e:
+                    # 이전 실행의 CSV를 지워 묵은 주문내역을 이번 결과로 보이지 않게 한다
+                    logging.error(f"[API] 당일 주문내역 조회 실패: {type(e).__name__}: {e}")
+                    from pathlib import Path as _P
+                    _P(f'./data/order_history_processed/order_history_processed_{selected_user}_{account_index}.csv').unlink(missing_ok=True)
+            else:
+                save_orders_history(selected_user, account_index)
+                order_history_data_preprocessing(selected_user, account_index)
             file_path = f'./data/order_history_processed/order_history_processed_{selected_user}_{account_index}.csv'
             df_order_history = load_csv_if_exists(file_path)
             if df_order_history is None or df_order_history.empty:
@@ -926,6 +949,7 @@ def hts_orders_from_supabase(
                         rejected_lines = "\n".join([
                             f"▶ {row['매매구분']} {row['종목코드']} {row['주문량']}주 "
                             f"@ ${float(str(row['주문가']).replace(',', '')):,.2f} ({row['주문유형']})"
+                            + (f"\n   사유: {row['거부사유']}" if str(row.get('거부사유') or '').strip() not in ('', 'nan') else "")
                             for _, row in df_rejected.iterrows()
                         ])
                         send_telegram_message(

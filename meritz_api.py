@@ -278,9 +278,18 @@ class MeritzClient:
         return None
 
     def orders_today(self, fill: str = "0", side: str = "0") -> list[dict]:
-        """당일 주문·체결 원본 행. fill "0" 전체 "1" 체결 "2" 미체결 / side "0" 전체 "1" 매도 "2" 매수."""
-        rows = self._query("/trading/v1/overseas/orders/today",
-                           {"cntg_cls_code": fill, "seln_byov_clcd": side})
+        """당일 주문·체결 원본 행. fill "0" 전체 "1" 체결 "2" 미체결 / side "0" 전체 "1" 매도 "2" 매수.
+        이 API는 연속조회가 안 되므로, 더 남았다는 응답이면 예외 — 일부만 보고 '미체결 없음'으로 판단해
+        같은 주문을 또 내는 일이 없게."""
+        data = self._call("GET", "/trading/v1/overseas/orders/today",
+                          params={"cntg_cls_code": fill, "seln_byov_clcd": side},
+                          ok_codes={RSP_QUERY_DONE, RSP_QUERY_MORE, RSP_QUERY_EMPTY})
+        if str(data.get("rsp_cd")) == RSP_QUERY_EMPTY:
+            return []
+        if str(data.get("rsp_cd")) == RSP_QUERY_MORE or str(data.get("tr_cont") or "0") == "1":
+            raise MeritzApiError("당일 주문내역이 한 번에 다 오지 않음 — 전체를 확인할 수 없음",
+                                 rsp_cd=str(data.get("rsp_cd") or ""))
+        rows = data.get("data") or []
         return rows if isinstance(rows, list) else [rows]
 
     def orders_history(self, start_yyyymmdd: str, end_yyyymmdd: str, fill: str = "0") -> list[dict]:
