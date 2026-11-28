@@ -82,6 +82,22 @@ def save_balance_via_api(client: MeritzClient, user: str, account_index: int, da
     _write_balance(df_bal, currencies, bal_path, fx_path)
 
 
+def save_executions_via_api(client: MeritzClient, user: str, account_index: int,
+                            inquiry_start_date: str | None = None, inquiry_end_date: str | None = None,
+                            data_dir: Path | None = None) -> None:
+    """체결내역만 API로 받아 HTS 경로와 같은 CSV로 저장 (시간외 작업용 — HTS [6114] 저장·전처리 대신)."""
+    start = inquiry_start_date or _yesterday()
+    end = inquiry_end_date or _yesterday()
+    root = Path(data_dir) if data_dir else BASE_DIR / "data"
+    exec_dir = root / "all_order_execution_processed"
+    exec_name = f"all_order_execution_processed_{user}_{account_index}_{start}-{end}.csv"
+    (exec_dir / exec_name).unlink(missing_ok=True)
+    logging.info(f">>>>> [API] 체결내역 조회 {start}~{end} <<<<<")
+    df_exec = history_to_execution_df(client.orders_history(start, end))
+    logging.info(f"[API] 주문·체결 {len(df_exec)}건 (정정·취소 제외)\n{df_exec}")
+    save_csv(df_exec, str(exec_dir), exec_name)
+
+
 def collect_account_via_api(client: MeritzClient, user: str, account_index: int,
                             inquiry_start_date: str | None = None, inquiry_end_date: str | None = None,
                             data_dir: Path | None = None) -> None:

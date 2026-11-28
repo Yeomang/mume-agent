@@ -161,3 +161,47 @@ def save_order_history(client: MeritzClient, selected_user, account_index, data_
     save_csv(df, str(root / "order_history_processed"), f"order_history_processed_{selected_user}_{account_index}.csv")
     logging.info(f"[API] 당일 주문내역 {len(df)}건\n{df}")
     return df
+
+
+# 호가유형코드(조회) → 주문구분코드(취소 요청에 원주문 것을 그대로 넣음)
+_ASPR_TO_CLS = {"1": "05", "2": "01", "4": "31", "5": "32", "6": "33", "7": "34"}
+
+
+def cancel_all_unfilled(client: MeritzClient, selected_user, account_index, is_test_mode: bool = False) -> tuple[bool, str]:
+    """미체결 주문 일괄 취소 (hts_cancel_orders 와 같은 반환: (성공, "" | "미체결 주문 없음" | 실패내용)).
+    조회가 실패하면 (False, 사유)."""
+    try:
+        rows = _live_orders(client.orders_today(fill="0"))
+    except Exception as e:
+        return False, f"당일 주문내역 조회 실패: {e}"
+    targets = []
+    for r in rows:
+        if str(r.get("ovrs_stck_oder_stat_cls_code") or "0") != "0":
+            continue
+        qty = int(_num(r.get("oder_able_qty")))
+        if qty > 0:
+            targets.append((r, qty))
+    if not targets:
+        logging.info(f"[API] {selected_user}/{account_index}번 미체결 주문 없음")
+        return True, "미체결 주문 없음"
+
+    failed = []
+    for r, qty in targets:
+        sym = r.get("ovrs_stck_symb_iscd") or str(r.get("iscd") or "").split(".")[0]
+        desc = f"#{r.get('oder_no')} {sym} {'매도' if str(r.get('seln_byov_clcd')) == '1' else '매수'} {qty}주 @ {r.get('ovrs_stck_oder_prc')}"
+        cls = _ASPR_TO_CLS.get(str(r.get("aspr_type_code") or ""))
+        if not cls:
+            failed.append(f"{desc} (알 수 없는 호가유형 {r.get('aspr_type_code')})")
+            continue
+        if is_test_mode:
+            logging.info(f"[API 테스트] 취소할 주문: {desc}")
+            continue
+        try:
+            no = client.cancel_order(str(r.get("oder_date")), str(r.get("oder_no")), cls, qty)
+            logging.info(f"[API] 취소 접수: {desc} → 취소번호 {no}")
+        except Exception as e:
+            logging.warning(f"[API] 취소 실패: {desc} — {e}")
+            failed.append(f"{desc} ({e})")
+    if failed:
+        return False, f"{len(failed)}/{len(targets)}건 취소 실패: " + "; ".join(failed)[:500]
+    return True, ""

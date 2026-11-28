@@ -14,6 +14,7 @@ from config import Config
 from supabase_client import get_supabase_client, supabase_fetch_all
 from tax_trades_store import load_tax_trades, split_tax_rows
 from automation_target_store import get_auth_user_ids
+from api_orders import place_orders as api_place_orders
 import logging
 import datetime as dt
 import pandas as pd
@@ -84,10 +85,12 @@ def hts_orders_aftermarket(
     inquiry_start_date=None,
     inquiry_end_date=None,
     cycles=None,
+    api_client=None,
 ):
     """
     Aftermarket 추가주문 실행
     - cycles: 실행할 사이클 번호 리스트 (None이면 해당 계좌의 모든 활성 사이클 실행)
+    - api_client: 그 계좌의 Open API 클라이언트 — 주면 주문을 HTS 화면 대신 API로 낸다
     Returns: 이번에 주문(거부 매도 재주문·보충매수)을 낸 종목 set — 같은 작업의 절세 매매가 그 종목을 미루는 데 씀
     """
     placed_tickers = set()
@@ -207,9 +210,13 @@ def hts_orders_aftermarket(
                 {"quantity": int(row['주문수량']), "price": float(row['주문단가']), "order_type_index": 0}
                 for _, row in sell_rejected_df.iterrows()
             ]
-            order_sell_success, order_sell_error = hts_order_sell(
-                selected_user, account_index, ticker, resubmit_sell_orders, is_test_mode
-            )
+            if api_client:
+                order_sell_success, order_sell_error = api_place_orders(
+                    api_client, selected_user, account_index, ticker, "SELL", resubmit_sell_orders, None, is_test_mode)
+            else:
+                order_sell_success, order_sell_error = hts_order_sell(
+                    selected_user, account_index, ticker, resubmit_sell_orders, is_test_mode
+                )
             if order_sell_success:
                 placed_tickers.add(ticker)
             if order_sell_success and not is_test_mode:
@@ -366,14 +373,18 @@ def hts_orders_aftermarket(
             ]
 
             if buy_orders:
-                order_buy_success, order_buy_error = hts_order_buy(
-                    selected_user,
-                    account_index,
-                    ticker,
-                    buy_orders,
-                    order_type_index,
-                    is_test_mode,
-                )
+                if api_client:
+                    order_buy_success, order_buy_error = api_place_orders(
+                        api_client, selected_user, account_index, ticker, "BUY", buy_orders, order_type_index, is_test_mode)
+                else:
+                    order_buy_success, order_buy_error = hts_order_buy(
+                        selected_user,
+                        account_index,
+                        ticker,
+                        buy_orders,
+                        order_type_index,
+                        is_test_mode,
+                    )
                 if order_buy_success:
                     placed_tickers.add(ticker)
                 if order_buy_success and not is_test_mode:

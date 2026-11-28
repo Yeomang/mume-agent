@@ -40,6 +40,7 @@ from utils import kill_window_by_title, to_yyyymmdd
 from job_control import register_job_pid, unregister_job_pid
 from automation_target_store import load_automation_target
 from config import Config
+from api_collect import get_api_client, save_executions_via_api
 
 
 def run_aftermarket_job(is_test_mode: bool = False, manual: bool = False):
@@ -121,29 +122,32 @@ def run_aftermarket_job(is_test_mode: bool = False, manual: bool = False):
             account_index = item["account"]
             cycles = item.get("cycles")
             set_log_context(job="aftermarket", user=user, account=account_index)
+            # Open API 앱키가 있는 계좌는 체결내역 조회·보충 주문을 API로 (절세 매매는 아직 HTS)
+            api_client = get_api_client(user, account_index, read_only=is_test_mode)
+            both = bool(inquiry_start_date and inquiry_end_date)
 
-            if inquiry_start_date and inquiry_end_date:
+            if api_client:
+                try:
+                    save_executions_via_api(api_client, user, account_index,
+                                            inquiry_start_date if both else None, inquiry_end_date if both else None)
+                except Exception as e:
+                    logging.error(f"[{user}/{account_index}번] API 체결내역 조회 실패 — 이 계좌 시간외 주문을 건너뜁니다: {type(e).__name__}: {e}")
+                    continue
+            elif both:
                 save_data_order_execution(user, account_index, inquiry_start_date, inquiry_end_date)
                 order_execution_data_preprocessing(user, account_index, inquiry_start_date, inquiry_end_date)
-                placed = hts_orders_aftermarket(
-                    user,
-                    account_index,
-                    is_test_mode,
-                    inquiry_start_date,
-                    inquiry_end_date,
-                    cycles,
-                )
             else:
                 save_data_order_execution(user, account_index)
                 order_execution_data_preprocessing(user, account_index)
-                placed = hts_orders_aftermarket(
-                    user,
-                    account_index,
-                    is_test_mode,
-                    None,
-                    None,
-                    cycles,
-                )
+            placed = hts_orders_aftermarket(
+                user,
+                account_index,
+                is_test_mode,
+                inquiry_start_date if both else None,
+                inquiry_end_date if both else None,
+                cycles,
+                api_client=api_client,
+            )
 
             # 절세 매매 (콘솔에서 예약한 '같은 수량 팔고 다시 사기') — 사이클을 골라 실행한 수동 작업에서는 하지 않음
             if not cycles:

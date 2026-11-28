@@ -12,6 +12,7 @@
 
 | 날짜 | 내용 |
 |------|------|
+| 2026-11-28 | [`api-migration`] 시간외·미체결 취소 작업 API — 앱키가 있는 계좌는 시간외 작업의 체결내역 조회(`save_executions_via_api`)와 거부 매도 재주문·보충매수를 API로, 미체결 일괄 취소는 당일 살아 있는 주문을 하나씩 API 취소(`api_orders.cancel_all_unfilled`, 원주문의 주문구분코드 그대로). 취소 작업은 모든 계좌가 API면 HTS 로그인 생략. 절세 매매는 아직 HTS라 시간외 작업의 HTS 로그인은 그대로 |
 | 2026-11-28 | [`api-migration`] 저녁 작업 API 주문(`api_orders.py`) — 앱키가 저장된 계좌는 잔고·예수금 조회(`save_balance_via_api`), 미체결 확인, 매도·매수 주문, 당일 주문내역 저장을 HTS 화면 대신 API로 (판단 로직·예수금 배분·텔레그램은 그대로, HTS 주문유형 번호 0/3/5 → 지정가/LOC/MOC). 사용자의 모든 계좌가 API면 HTS 로그인 생략, HTS 로그인이 실패해도 API 계좌는 진행. 테스트 모드는 보낼 주문을 로그로만 남김. 주문 응답이 없으면 재전송하지 않고 '접수 여부 확인 필요'로 알림, 당일 주문내역이 잘려 오면(연속조회 미지원) 미체결을 확인할 수 없다고 보고 그 계좌 주문 전체 스킵, 잔고 조회 실패 시 그 계좌 주문 스킵. 거부 알림에 브로커 거부 사유 표시. 실주문 시험은 아직 |
 | 2026-11-28 | [`api-migration`] 아침 작업 API 수집(`api_collect.py`) — Open API 앱키가 저장된 계좌는 체결내역·보유잔고·외화예수금을 HTS 화면 대신 API로 받아 HTS 경로와 같은 CSV(`all_order_execution_processed`·`stock_balance_processed`·`foreign_deposit_raw`)로 저장, 뒤의 Supabase 동기화는 그대로. 앱키는 계좌별로 Credential Manager(`secrets_manager.set_api_credentials`, 등록 `scripts/meritz_set_key.py`)에, 개발용 `.env`는 `MERITZ_ACCOUNT=사용자:계좌순번`이 맞을 때만 사용. 앱키 없는 계좌는 기존 HTS 그대로. 일별 계좌수익률은 아직 HTS. 실계좌로 11/27 체결·잔고 8개 컬럼·추정예수금·기준환율이 HTS가 넣은 Supabase 값과 같음을 확인 |
 | 2026-11-28 | [`api-migration`] `meritz_convert.py` 추가 — API 기간 주문체결내역·잔고를 HTS CSV 전처리 결과와 같은 컬럼의 DataFrame으로 변환(정정·취소 제거 규칙 동일, 거부는 `주문상태`='거부'), 기존 Supabase 동기화 코드를 그대로 쓰기 위함. 실계좌 11월 체결 76건·보유수량·평단이 Supabase 기록과 모두 일치함을 확인 |
@@ -575,8 +576,9 @@ Supabase `user_accounts` 테이블에서 `is_automation_target=true`인 계좌�
 2. 사용자별 루프:
    a. hts_login() — HTS 로그인
    b. 계좌별 루프:
-      i.  체결내역 CSV 저장 + 전처리
-      ii. hts_orders_aftermarket() — 시간외 추가매수 주문
+      i.  체결내역 CSV 저장 + 전처리 ([api-migration] API 계좌는 api_collect.save_executions_via_api)
+      ii. hts_orders_aftermarket() — 시간외 추가매수 주문 ([api-migration] API 계좌는 api_orders.place_orders)
+      iii. 절세 매매 (아직 HTS)
    c. HTS 종료
 ```
 
@@ -591,9 +593,10 @@ Supabase `user_accounts` 테이블에서 `is_automation_target=true`인 계좌�
 ```
 1. automation_target_store → 자동화 대상 조회
 2. 사용자별 루프:
-   a. hts_login() — HTS 로그인
+   a. hts_login() — HTS 로그인 ([api-migration] 모든 계좌가 Open API면 생략)
    b. 계좌별 루프:
       i.  hts_cancel_orders() — [6100] 미체결 탭 전체 일괄 취소
+          ([api-migration] API 계좌는 api_orders.cancel_all_unfilled — 살아 있는 주문을 하나씩 취소)
       ii. 성공 시 콘솔 API POST /api/order-status/clear 호출
    c. HTS 종료
 3. 취소 결과 텔레그램 전송

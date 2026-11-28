@@ -41,6 +41,8 @@ from utils import kill_window_by_title, send_telegram_message
 from job_control import register_job_pid, unregister_job_pid
 from automation_target_store import load_automation_target, get_auth_user_id_for
 from config import Config
+from api_collect import get_api_client
+from api_orders import cancel_all_unfilled as api_cancel_all_unfilled
 
 
 def _clear_order_status(auth_user_id: str, account_index: int):
@@ -132,25 +134,36 @@ def run_cancel_orders_job(is_test_mode: bool = False, manual: bool = False):
 
         set_log_context(job="cancel", user=user)
         auth_uid = get_auth_user_id_for(user)
-        # 공동인증서 로그인
-        login_ok = hts_login(exe_path, user)
-        if not login_ok:
-            logging.error(f"[{user}] HTS 로그인 실패 — 해당 사용자의 모든 작업을 건너뜁니다.")
-            kill_window_by_title(hts_window_name)
-            continue
+        # Open API 앱키가 있는 계좌는 HTS 없이 API로 취소 (모든 계좌가 API면 HTS 로그인 생략)
+        api_clients = {item["account"]: get_api_client(user, item["account"], read_only=is_test_mode)
+                       for item in account_items}
+        need_hts = any(c is None for c in api_clients.values())
+        login_ok = False
+        if need_hts:
+            # 공동인증서 로그인
+            login_ok = hts_login(exe_path, user)
+            if not login_ok:
+                logging.error(f"[{user}] HTS 로그인 실패 — 이 사용자의 HTS 계좌 작업을 건너뜁니다 (API 계좌는 진행).")
+                kill_window_by_title(hts_window_name)
 
         for item in account_items:
             account_index = item["account"]
             set_log_context(job="cancel", user=user, account=account_index)
+            api_client = api_clients[account_index]
+            if not api_client and not login_ok:
+                continue
 
-            logging.info(f">>>>> {user}님의 {account_index}번 계좌 미체결 주문 일괄 취소 시작 <<<<<")
+            logging.info(f">>>>> {user}님의 {account_index}번 계좌 미체결 주문 일괄 취소 시작{' (API)' if api_client else ''} <<<<<")
 
             # 미체결 주문 일괄 취소 실행
-            success, error = hts_cancel_orders(
-                user,
-                account_index,
-                is_test_mode,
-            )
+            if api_client:
+                success, error = api_cancel_all_unfilled(api_client, user, account_index, is_test_mode)
+            else:
+                success, error = hts_cancel_orders(
+                    user,
+                    account_index,
+                    is_test_mode,
+                )
 
             if success and error == "미체결 주문 없음":
                 logging.info(f"[{user} | {account_index}번 계좌] 미체결 주문 없음")
@@ -167,7 +180,8 @@ def run_cancel_orders_job(is_test_mode: bool = False, manual: bool = False):
                 _clear_order_status(auth_uid, account_index)
 
         # HTS 프로그램 종료
-        kill_window_by_title(hts_window_name)
+        if need_hts:
+            kill_window_by_title(hts_window_name)
     set_log_context()
 
     # ─────────────────────────────────────
