@@ -108,7 +108,7 @@ def _trigger_daily_return_rebuild(auth_user_id: str) -> bool:
         return False
 
 
-def sync_daily_return_to_db(selected_user: str, account_index: int):
+def sync_daily_return_to_db(selected_user: str, account_index: int, source: str = "hts"):
     """CSV를 파싱해 account_daily_return에 upsert하고, 사람 판단이 필요한
     입출금(미분류)이 있으면 텔레그램으로 알린 뒤, 콘솔에 재계산을 트리거한다.
 
@@ -188,8 +188,9 @@ def sync_daily_return_to_db(selected_user: str, account_index: int):
             f"📅 *[자산 이력 안내]*\n\n"
             f"▶ 계좌: {selected_user} | {account_index}번째 계좌\n"
             f"▶ 일별 계좌수익률 최초 동기화 완료 ({dates[0]} ~ {dates[-1]}, {len(rows)}건)\n\n"
-            f"⚠️ iMeritz는 최근 2년치까지만 자동 수집됩니다.\n"
-            f"그 이전 기록이 필요하면 콘솔 CSV 업로드를 이용해주세요."
+            + (f"⚠️ Open API는 오늘부터 하루씩 쌓입니다 (지난 기록은 받을 수 없음).\n"
+               if source == "api" else f"⚠️ iMeritz는 최근 2년치까지만 자동 수집됩니다.\n")
+            + f"그 이전 기록이 필요하면 콘솔 CSV 업로드를 이용해주세요."
         )
         send_telegram_message(Config.TELEGRAM_BOT_TOKEN_EXECUTION, Config.TELEGRAM_CHAT_ID, message)
         logging.info(f"[일별계좌수익률] {selected_user}/{account_index} 최초 동기화 안내 알림 전송")

@@ -121,3 +121,116 @@ def collect_account_via_api(client: MeritzClient, user: str, account_index: int,
 
     save_csv(df_exec, str(exec_dir), exec_name)
     _write_balance(df_bal, currencies, bal_path, fx_path)
+
+
+# ─────────────────────────────────────
+# 일별 계좌수익률 (HTS [2363] 대신)
+# ─────────────────────────────────────
+
+_MAX_FILL_DAYS = 14   # 이보다 오래 비면 직전 값으로 채우지 않고 오늘만 (몇 주씩 같은 값으로 채우면 차트가 거짓이 됨)
+_NOT_CASHFLOW_WORDS = ("세금", "배당", "이자", "이용료", "환전")   # 입금·출금이 이름에 있어도 수익·내부 이동인 것
+
+
+def is_cashflow(tx: dict) -> bool:
+    """거래내역 한 줄이 계좌 밖과의 입출금인지 (외화대체입금·외화대체출금·전자계좌출금 등).
+    배당·이용료·세금·환전·RP·매매는 입출금이 아님 — 2026년 실계좌 HTS 입출금 3건과 같게 맞춘 규칙."""
+    name = str(tx.get("smcd_name") or "")
+    if str(tx.get("cncl_yn") or "N") == "Y":
+        return False
+    if str(tx.get("tr_type_code") or "") not in ("01", "02"):
+        return False
+    if not ("입금" in name or "출금" in name):
+        return False
+    return not any(w in name for w in _NOT_CASHFLOW_WORDS)
+
+
+def cashflow_by_date(transactions: list[dict]) -> dict[str, float]:
+    """{'YYYY-MM-DD': 원화 입출금 합 (입금 +, 출금 −)}."""
+    out: dict[str, float] = {}
+    for t in transactions:
+        if not is_cashflow(t):
+            continue
+        d = str(t.get("tr_date") or "")
+        if len(d) != 8:
+            continue
+        key = f"{d[:4]}-{d[4:6]}-{d[6:]}"
+        amt = float(t.get("tr_amt") or 0)
+        out[key] = out.get(key, 0.0) + (amt if str(t.get("io_cls_code")) == "1" else -amt)
+        logging.info(f"[API] 입출금 {key} {t.get('smcd_name')} {'+' if str(t.get('io_cls_code')) == '1' else '-'}{amt:,.0f}원")
+    return out
+
+
+def _last_daily_return(user: str, account_index: int) -> tuple[str, float] | None:
+    """Supabase에 저장된 이 계좌의 마지막 (날짜, 계좌평가액). 없으면 None. 조회 실패는 예외."""
+    from supabase_client import get_supabase_client
+    from automation_target_store import get_auth_user_id_for, get_account_id_for
+    sb = get_supabase_client()
+    uid, aid = get_auth_user_id_for(user), get_account_id_for(user, account_index)
+    if sb is None or not uid or not aid:
+        raise RuntimeError("Supabase 또는 계좌 정보를 찾지 못함")
+    res = (sb.table("account_daily_return").select("snapshot_date, account_value_krw")
+           .eq("auth_user_id", uid).eq("account_id", aid).order("snapshot_date", desc=True).limit(1).execute())
+    if not res.data:
+        return None
+    return str(res.data[0]["snapshot_date"])[:10], float(res.data[0].get("account_value_krw") or 0)
+
+
+def save_daily_return_via_api(client: MeritzClient, user: str, account_index: int,
+                              today: dt.date | None = None, last: tuple[str, float] | None | bool = False,
+                              data_dir: Path | None = None) -> Path:
+    """일별 계좌수익률을 HTS [2363] CSV와 같은 모양(일자·계좌평가액·매매금액·입출금액, 원화)으로 저장한다
+    → daily_return_update_supabase.sync_daily_return_to_db 가 그대로 올린다.
+
+    HTS는 주말까지 모든 날짜 값을 주지만 API는 조회한 순간의 값뿐이라:
+    - 오늘: 계좌평가액 = 자산평가 조회 aset_vltn_amt (HTS 당일 값과 원 단위까지 같았음)
+    - 마지막 저장일 ~ 어제의 빈 날: 직전 저장 값을 그대로 (작업이 안 도는 일·월 — 미국장이 없어 환율 차이 정도)
+      (콘솔 총자산은 날짜별로 모든 계좌를 더하므로 한 계좌만 비면 그날 총자산이 꺼져 보인다)
+    - 입출금액: 거래내역의 실제 날짜(tr_date)로, 마지막 저장일 것도 다시 계산 (그날 아침 이후 입출금 반영)
+    - 매매금액: 그날 주문의 체결금액 합 × 지금 환율 (화면 표시용 근사 — HTS는 그날 환율)
+    last: 테스트용 — 주면 Supabase 조회 대신 씀 (None = 저장된 값 없음).
+    """
+    today = today or dt.date.today()
+    root = Path(data_dir) if data_dir else BASE_DIR / "data"
+    path = root / "daily_return_raw" / f"daily_return_raw_{user}_{account_index}.csv"
+    path.unlink(missing_ok=True)   # 중간에 실패하면 예전 파일이 이번 결과로 올라가지 않게
+    if last is False:
+        last = _last_daily_return(user, account_index)
+    start = today
+    if last:
+        last_date = dt.date.fromisoformat(last[0])
+        if last_date > today:
+            raise RuntimeError(f"저장된 마지막 날짜({last[0]})가 오늘보다 뒤")
+        if (today - last_date).days <= _MAX_FILL_DAYS:
+            start = last_date
+        else:
+            logging.warning(f"[API] 일별 수익률 마지막 저장일 {last[0]}이 {_MAX_FILL_DAYS}일보다 오래돼 빈 날을 채우지 않고 오늘만 저장")
+    s8, e8 = start.strftime("%Y%m%d"), today.strftime("%Y%m%d")
+
+    value_now = float(client.valuation().get("aset_vltn_amt") or 0)
+    if value_now <= 0:
+        raise RuntimeError("자산평가 조회 결과가 0 — 저장하지 않음")
+    flows = cashflow_by_date(client.transactions(s8, e8))
+    rate = next((c["exchange_rate"] for c in client.currencies() if c["currency"] == "USD"), 0.0)
+    trade_usd: dict[str, float] = {}
+    for _, r in history_to_execution_df(client.orders_history(s8, e8)).iterrows():
+        if int(r["체결수량"] or 0):
+            trade_usd[r["주문일자"]] = trade_usd.get(r["주문일자"], 0.0) + abs(int(r["체결수량"])) * float(r["체결단가"])
+
+    rows = []
+    d = start
+    while d <= today:
+        key = d.isoformat()
+        if d == today:
+            value = value_now
+        else:
+            value = last[1]   # 마지막 저장일은 그 값 그대로, 그 뒤 빈 날은 직전 값
+        rows.append([key, f"{value:.0f}", f"{trade_usd.get(key, 0.0) * rate:.0f}", f"{flows.get(key, 0.0):.0f}"])
+        d += dt.timedelta(days=1)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["일자", "계좌평가액", "매매금액", "입출금액"])
+        w.writerows(rows)
+    logging.info(f"[API] 일별 계좌수익률 {len(rows)}일 ({rows[0][0]}~{rows[-1][0]}) → {path}\n{rows}")
+    return path

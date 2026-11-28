@@ -32,6 +32,7 @@ PROD_BASE_URL = "https://openapi.imeritz.com:9443"
 RSP_QUERY_DONE = "5766"
 RSP_QUERY_MORE = "5762"
 RSP_QUERY_EMPTY = "5820"
+RSP_QUERY_EMPTY_ALT = "5822"   # 거래내역 조회 등 일부 API의 '자료 없음'
 RSP_ORDER_OK = "0001"
 RSP_PLAIN_OK = "0000"   # 현재가·장운영 등 일부 조회 (실서버 확인 2026-11-28)
 
@@ -116,15 +117,21 @@ class MeritzClient:
         with self._lock:
             if self._token and time.time() < self._token_expires:
                 return self._token
-        try:
-            r = self._session.post(
-                f"{self.base_url}/oauth2/token",
-                data={"grant_type": "client_credentials", "client_id": self._app_key,
-                      "client_secret": self._app_secret, "scope": "login"},
-                headers={"content-type": "application/x-www-form-urlencoded"},
-                timeout=self.timeout)
-        except requests.RequestException as e:
-            raise MeritzApiError(f"토큰 서버 연결 실패: {type(e).__name__}", retryable=True) from None
+        for attempt in range(2):   # 토큰 발급은 다시 요청해도 안전 — 연결 실패만 5초 뒤 한 번 더
+            try:
+                r = self._session.post(
+                    f"{self.base_url}/oauth2/token",
+                    data={"grant_type": "client_credentials", "client_id": self._app_key,
+                          "client_secret": self._app_secret, "scope": "login"},
+                    headers={"content-type": "application/x-www-form-urlencoded"},
+                    timeout=self.timeout)
+                break
+            except requests.RequestException as e:
+                if attempt == 0:
+                    log.warning(f"토큰 서버 연결 실패({type(e).__name__}) — 5초 뒤 다시 시도")
+                    time.sleep(5)
+                    continue
+                raise MeritzApiError(f"토큰 서버 연결 실패: {type(e).__name__}", retryable=True) from None
         body = self._json(r)
         if r.status_code != 200 or not body.get("access_token"):
             raise MeritzApiError(
@@ -200,9 +207,9 @@ class MeritzClient:
 
     def _query(self, path: str, params: dict | None = None, ok_codes: set[str] | None = None) -> list | dict:
         """조회 한 번. 자료 없음(5820)이면 빈 리스트."""
-        codes = ok_codes or {RSP_QUERY_DONE, RSP_QUERY_MORE, RSP_QUERY_EMPTY, RSP_PLAIN_OK}
+        codes = ok_codes or {RSP_QUERY_DONE, RSP_QUERY_MORE, RSP_QUERY_EMPTY, RSP_QUERY_EMPTY_ALT, RSP_PLAIN_OK}
         data = self._call("GET", path, params=params, ok_codes=codes)
-        if str(data.get("rsp_cd")) == RSP_QUERY_EMPTY:
+        if str(data.get("rsp_cd")) in (RSP_QUERY_EMPTY, RSP_QUERY_EMPTY_ALT):
             return []
         return data.get("data") if data.get("data") is not None else []
 
@@ -214,8 +221,8 @@ class MeritzClient:
         seen: set[str] = set()
         for _ in range(max_pages):
             data = self._call("GET", path, params=req,
-                              ok_codes={RSP_QUERY_DONE, RSP_QUERY_MORE, RSP_QUERY_EMPTY})
-            if str(data.get("rsp_cd")) == RSP_QUERY_EMPTY:
+                              ok_codes={RSP_QUERY_DONE, RSP_QUERY_MORE, RSP_QUERY_EMPTY, RSP_QUERY_EMPTY_ALT})
+            if str(data.get("rsp_cd")) in (RSP_QUERY_EMPTY, RSP_QUERY_EMPTY_ALT):
                 return rows
             page = data.get("data") or []
             rows += page if isinstance(page, list) else [page]
@@ -283,8 +290,8 @@ class MeritzClient:
         같은 주문을 또 내는 일이 없게."""
         data = self._call("GET", "/trading/v1/overseas/orders/today",
                           params={"cntg_cls_code": fill, "seln_byov_clcd": side},
-                          ok_codes={RSP_QUERY_DONE, RSP_QUERY_MORE, RSP_QUERY_EMPTY})
-        if str(data.get("rsp_cd")) == RSP_QUERY_EMPTY:
+                          ok_codes={RSP_QUERY_DONE, RSP_QUERY_MORE, RSP_QUERY_EMPTY, RSP_QUERY_EMPTY_ALT})
+        if str(data.get("rsp_cd")) in (RSP_QUERY_EMPTY, RSP_QUERY_EMPTY_ALT):
             return []
         if str(data.get("rsp_cd")) == RSP_QUERY_MORE or str(data.get("tr_cont") or "0") == "1":
             raise MeritzApiError("당일 주문내역이 한 번에 다 오지 않음 — 전체를 확인할 수 없음",

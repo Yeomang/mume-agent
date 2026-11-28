@@ -44,7 +44,7 @@ from utils import kill_window_by_title, to_yyyymmdd, block_input, send_telegram_
 from job_control import register_job_pid, unregister_job_pid
 from automation_target_store import load_automation_target, get_auth_user_ids
 from config import Config
-from api_collect import get_api_client, collect_account_via_api
+from api_collect import get_api_client, collect_account_via_api, save_daily_return_via_api
 
 
 def run_morning_job(is_test_mode: bool = False, manual: bool = False):
@@ -121,21 +121,31 @@ def run_morning_job(is_test_mode: bool = False, manual: bool = False):
             continue
 
         set_log_context(job="morning", user=user)
-        login_ok = hts_login(exe_path, user)
-        if not login_ok:
-            logging.error(f"[{user}] HTS 로그인 실패 — 해당 사용자의 모든 작업을 건너뜁니다.")
-            kill_window_by_title(hts_window_name)
-            continue
+        # Open API 앱키가 있는 계좌는 HTS 없이 API로 (모든 계좌가 API면 HTS 로그인 생략)
+        api_clients = {item["account"]: get_api_client(user, item["account"]) for item in account_items}
+        need_hts = any(c is None for c in api_clients.values())
+        login_ok = False
+        first_login_failed = False   # 처음 로그인 실패는 예전처럼 조용히 건너뜀 (재로그인 실패만 실패 목록에)
+        if need_hts:
+            login_ok = hts_login(exe_path, user)
+            if not login_ok:
+                first_login_failed = True
+                logging.error(f"[{user}] HTS 로그인 실패 — 이 사용자의 HTS 계좌 작업을 건너뜁니다 (API 계좌는 진행).")
+                kill_window_by_title(hts_window_name)
+        else:
+            logging.info(f"[{user}] 모든 계좌가 Open API — HTS 로그인 생략")
 
         for i, item in enumerate(account_items):
             account_index = item["account"]
             cycles = item.get("cycles")
+            api_client = api_clients[account_index]
             set_log_context(job="morning", user=user, account=account_index)
-            if not login_ok:
-                failures.append((user, account_index, "앞 계좌 실패 뒤 HTS 다시 로그인 실패 — 건너뜀"))
+            if not api_client and not login_ok:
+                if not first_login_failed:
+                    failures.append((user, account_index, "앞 계좌 실패 뒤 HTS 다시 로그인 실패 — 건너뜀"))
                 continue
             try:
-                _run_account(user, account_index, cycles, is_test_mode, inquiry_start_date, inquiry_end_date)
+                _run_account(user, account_index, cycles, is_test_mode, inquiry_start_date, inquiry_end_date, api_client)
             except Exception as e:
                 if "no active desktop" in str(e).lower():
                     raise   # 화면 세션이 끊겨 복구도 못 함 — 다음 계좌도 똑같이 실패하므로 작업 중단
@@ -143,12 +153,13 @@ def run_morning_job(is_test_mode: bool = False, manual: bool = False):
                 logging.error(traceback.format_exc())
                 failures.append((user, account_index, f"{type(e).__name__}: {e}"))
                 block_input(False)
-                if i < len(account_items) - 1:
+                if not api_client and i < len(account_items) - 1:
                     # 실패한 화면·저장 창 등이 남아 있을 수 있어 HTS를 새로 켜고 로그인한 뒤 진행
                     logging.info(f"[{user}] HTS 상태를 알 수 없어 다시 로그인한 뒤 다음 계좌를 진행합니다.")
                     login_ok = hts_login(exe_path, user)
 
-        kill_window_by_title(hts_window_name)
+        if need_hts:
+            kill_window_by_title(hts_window_name)
     set_log_context()
 
     # 2주 이상 된 order_status 정리 — 수동 실행 시 스킵 (재실행마다 추가 삭제 방지)
@@ -163,9 +174,9 @@ def run_morning_job(is_test_mode: bool = False, manual: bool = False):
         raise RuntimeError(f"아침 작업 {len(failures)}개 계좌 실패: {failures}")
 
 
-def _run_account(user, account_index, cycles, is_test_mode, inquiry_start_date, inquiry_end_date):
-    """계좌 하나의 아침 작업: 체결내역 → 보유잔고·예수금 → 일별 계좌수익률 → 체결내역 Supabase 동기화."""
-    api_client = get_api_client(user, account_index)
+def _run_account(user, account_index, cycles, is_test_mode, inquiry_start_date, inquiry_end_date, api_client=None):
+    """계좌 하나의 아침 작업: 체결내역 → 보유잔고·예수금 → 일별 계좌수익률 → 체결내역 Supabase 동기화.
+    api_client: 그 계좌의 Open API 클라이언트 — 주면 HTS 화면 대신 API로 받는다."""
     if api_client:
         # Open API 앱키가 있는 계좌 — 체결내역·보유잔고·외화예수금을 HTS 화면 대신 API로 받아 같은 CSV로 저장
         logging.info(f"[{user}/{account_index}번] Open API로 체결내역·잔고 수집")
@@ -190,8 +201,17 @@ def _run_account(user, account_index, cycles, is_test_mode, inquiry_start_date, 
     _sync_stock_balance_to_db(user, account_index)
 
     # HTS에서 일별 계좌수익률 데이터 csv로 저장 후 Supabase에 동기화 (계좌 레벨)
-    save_data_daily_return(user, account_index)
-    sync_daily_return_to_db(user, account_index)
+    if api_client:
+        # API는 조회 순간 값뿐 — 오늘 값 + 마지막 저장일 뒤 빈 날은 직전 값, 입출금은 거래내역으로 (api_collect 참고).
+        # 실패해도 체결 반영은 해야 하므로 여기서 멈추지 않는다.
+        try:
+            save_daily_return_via_api(api_client, user, account_index)
+            sync_daily_return_to_db(user, account_index, source="api")
+        except Exception as e:
+            logging.warning(f"[일별계좌수익률] {user}/{account_index} API 수집 실패 — 다음 아침에 빈 날까지 채움: {type(e).__name__}: {e}")
+    else:
+        save_data_daily_return(user, account_index)
+        sync_daily_return_to_db(user, account_index)
 
     # Supabase에 체결내역 업데이트 (사이클 레벨)
     orders_execution_update_supabase(

@@ -12,6 +12,7 @@
 
 | 날짜 | 내용 |
 |------|------|
+| 2026-11-28 | [`api-migration`] 일별 계좌수익률 API(`api_collect.save_daily_return_via_api`) — HTS [2363] CSV와 같은 모양으로 저장해 기존 `sync_daily_return_to_db`로 올림. 오늘 계좌평가액 = 자산평가 `aset_vltn_amt`, 마지막 저장일 뒤 빈 날(작업 안 도는 일·월)은 직전 값(콘솔 총자산이 날짜별 전 계좌 합이라 한 계좌만 비면 그날이 꺼져 보임, 14일 넘게 비면 오늘만), 입출금은 거래내역 실제 날짜로(입금·출금 적요 중 배당·세금·이자·이용료·환전 제외 — 2026년 HTS 입출금 3건과 원 단위 일치), 매매금액은 그날 주문 체결금액 × 지금 환율(근사). 실패해도 체결 반영은 계속. 이제 아침 작업도 모든 계좌가 API면 HTS 로그인 생략 → API 계좌는 네 작업 모두 HTS 없이 동작. 거래내역 '자료 없음' 5822 처리, 토큰 발급 연결 실패 시 5초 뒤 1회 재시도 |
 | 2026-11-28 | [`api-migration`] 절세 매매 API(`hts_tax_trades`) — 앱키 있는 계좌는 체결·잔고 확인, 매도·재매수 주문, 덜 체결된 주문 취소를 API로. 취소는 이 절세 매매의 주문번호만(`api_orders.cancel_orders`) — HTS 일괄취소는 같은 시간외 작업의 다른 종목 주문까지 취소할 수 있었음. 응답 없는 주문은 다시 내지 않음(두 번 팔리거나 사지 않게). 이제 시간외 작업도 모든 계좌가 API면 HTS 로그인 생략. `place_orders`가 접수 주문번호·결과 불확실 여부를 돌려줌 |
 | 2026-11-28 | [`api-migration`] 실주문 시험 스크립트 `scripts/meritz_order_test.py` — 사람이 직접 실행, 주문마다 y 확인. 체결 안 될 가격의 1주 LOC 매수·지정가 매수·LOC 매도와 MOC 매수·MOC 매도를 넣고 접수·상태·취소까지 확인 (MOC 매수 접수 여부, 시간외 지정가 확인용) |
 | 2026-11-28 | [`api-migration`] 시간외·미체결 취소 작업 API — 앱키가 있는 계좌는 시간외 작업의 체결내역 조회(`save_executions_via_api`)와 거부 매도 재주문·보충매수를 API로, 미체결 일괄 취소는 당일 살아 있는 주문을 하나씩 API 취소(`api_orders.cancel_all_unfilled`, 원주문의 주문구분코드 그대로). 취소 작업은 모든 계좌가 API면 HTS 로그인 생략. 절세 매매는 아직 HTS라 시간외 작업의 HTS 로그인은 그대로 |
@@ -541,7 +542,7 @@ Supabase `user_accounts` 테이블에서 `is_automation_target=true`인 계좌�
 ```
 1. automation_target_store → 자동화 대상 조회
 2. 사용자별 루프:
-   a. hts_login() — HTS 로그인
+   a. hts_login() — HTS 로그인 ([api-migration] 모든 계좌가 Open API면 생략)
    b. 계좌별 루프 (_run_account):
       i.  [6114] 체결내역 CSV 저장 (지정 기간 또는 기본 기간)
       ii. 체결내역 CSV 전처리 (이중 헤더 정규화, 중복 제거)
@@ -549,7 +550,7 @@ Supabase `user_accounts` 테이블에서 `is_automation_target=true`인 계좌�
           ※ [api-migration] Open API 앱키가 저장된 계좌는 i~iii 대신 api_collect.collect_account_via_api()
             — API로 받아 같은 경로·같은 모양의 CSV를 저장 (외화예수금 CSV 포함)
       iv. 외화예수금 + 보유잔고 → Supabase 동기화
-      v.  [2363] 일별 계좌수익률 CSV 저장 → Supabase 동기화
+      v.  [2363] 일별 계좌수익률 CSV 저장 → Supabase 동기화 ([api-migration] API 계좌는 api_collect.save_daily_return_via_api)
       vi. order_execution_update_supabase() — 체결 데이터 cycle_trades INSERT
                                            → 콘솔 /recompute 트리거
       ※ 계좌 하나가 실패하면 기록해 두고 HTS 재로그인 후 다음 계좌 진행
@@ -562,11 +563,11 @@ Supabase `user_accounts` 테이블에서 `is_automation_target=true`인 계좌�
 ### API 전환 메모 (`api-migration` 브랜치, 실계좌로 확인한 것)
 
 - **체결·잔고·예수금**: API 결과가 HTS CSV 전처리 결과와 같음 (11월 체결 76건, 잔고 8개 컬럼, 추정예수금·기준환율).
-- **일별 계좌수익률(아직 HTS)** — API로 옮길 때 쓸 대응:
+- **일별 계좌수익률** (`save_daily_return_via_api`) — 대응 규칙:
   - 계좌평가액 = `/accounts/v1/me/valuation`의 `aset_vltn_amt` (조회 시점 값, HTS 당일 행과 원 단위까지 같음)
   - 입출금액 = `/accounts/v1/me/transactions` 중 입금·출금 적요(예: 007310 외화대체입금 +, 007320 외화대체출금 −, 102020 전자계좌출금 −)의 `tr_amt`, 날짜는 `tr_date` — 2026년 HTS 입출금 3건과 같음. 배당·이용료·세금환급·환전·RP(슈퍼365)는 입출금 아님
   - 매매금액 = 그날 주문의 체결금액 합 × 그날 환율 (거래내역 `tr_date`는 결제일이라 HTS 날짜와 다름, 화면 표시용 값이라 근사로 충분)
-  - HTS는 주말 포함 모든 날짜 행을 주지만 API는 조회한 날 값만 있음 → 빈 날 처리 방식을 정해야 함
+  - HTS는 주말 포함 모든 날짜 행을 주지만 API는 조회한 날 값만 있음 → 빈 날은 직전 값으로 채움. 주말(토→화)은 사이에 미국장이 없어 맞지만, 평일 아침 작업이 실패해 빈 날은 그 사이 미국장 결과가 빠져 부정확 (다음 성공한 날 값은 정확)
 - **SOXL 거래소**: 아멕스 (주문·잔고 `0066`, 시세 `AX`).
 - **브로커 가격 제한**: 거부 사유 `LimitPrice {40.24 > 40.01% Limit 30.00% thru nbbo}` — 지정가가 매도호가보다 30% 넘게 높으면 거부로 보임.
 
