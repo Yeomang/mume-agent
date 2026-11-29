@@ -21,6 +21,7 @@ user_accounts.is_automation_target = true 이고 broker = '메리츠'인 계좌�
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Dict, List, Tuple
 
@@ -64,18 +65,31 @@ def _load_from_supabase() -> Dict[str, List[int]] | None:
             except Exception as e:
                 logging.warning(f"[automation_target] agent_settings 역조회 실패: {e}")
 
-        query = (
-            sb.table("user_accounts")
-            .select("id,auth_user_id,user_name,account_index")
-            .eq("is_automation_target", True)
-            .eq("broker", "메리츠")
-        )
-        if owner_uid:
-            query = query.eq("auth_user_id", owner_uid)
-            logging.info(f"[automation_target] auth_user_id 필터 적용: {owner_uid[:8]}...")
+        def _query(columns):
+            q = (
+                sb.table("user_accounts")
+                .select(columns)
+                .eq("is_automation_target", True)
+                .eq("broker", "메리츠")
+            )
+            if owner_uid:
+                q = q.eq("auth_user_id", owner_uid)
+            return q.execute()
 
-        res = query.execute()
+        if owner_uid:
+            logging.info(f"[automation_target] auth_user_id 필터 적용: {owner_uid[:8]}...")
+        try:
+            res = _query("id,auth_user_id,user_name,account_index,run_on")
+        except Exception as e:
+            # 콘솔 050 마이그레이션 전(run_on 칸 없음) — 예전처럼 전부 Windows가 실행
+            logging.info(f"[automation_target] 실행 위치(run_on) 없이 조회: {e}")
+            res = _query("id,auth_user_id,user_name,account_index")
         rows = res.data or []
+        # 콘솔에서 실행 위치를 'Linux로 실행'으로 바꾼 계좌는 Linux 서버(meritz-agent)가 주문·반영 — 여기서는 건너뛴다
+        linux = [f"{r.get('user_name')} {r.get('account_index')}번" for r in rows if r.get("run_on") == "linux"]
+        if linux:
+            logging.info(f"[automation_target] Linux로 실행되는 계좌라 건너뜀: {linux}")
+        rows = [r for r in rows if r.get("run_on") != "linux"]
         if not rows:
             return None
 
@@ -107,6 +121,48 @@ def _load_from_supabase() -> Dict[str, List[int]] | None:
     except Exception as e:
         logging.warning(f"[automation_target] Supabase 조회 실패: {e}")
         return None
+
+
+def linux_run_accounts() -> set | None:
+    """콘솔에서 실행 위치를 'Linux로 실행'으로 바꾼 (사용자, 계좌순번) — 이 Windows 에이전트는 실행하지 않는다.
+    마이그레이션 전이면 빈 집합, 조회 자체가 실패하면 None (호출부가 판단)."""
+    try:
+        from supabase_client import get_supabase_client
+        from config import Config
+        sb = get_supabase_client()
+        if sb is None:
+            return None
+        q = sb.table("user_accounts").select("user_name,account_index,run_on").eq("run_on", "linux").eq("broker", "메리츠")
+        if Config.AGENT_AUTH_USER_ID:
+            q = q.eq("auth_user_id", Config.AGENT_AUTH_USER_ID)
+        try:
+            rows = q.execute().data or []
+        except Exception as e:
+            if "run_on" in str(e):
+                return set()   # 050 마이그레이션 전
+            raise
+        return {((r.get("user_name") or "").strip(), int(r["account_index"])) for r in rows if r.get("account_index") is not None}
+    except Exception as e:
+        logging.warning(f"[automation_target] Linux 실행 계좌 조회 실패: {e}")
+        return None
+
+
+def drop_linux_accounts(user_accounts_json: str) -> tuple[str | None, list]:
+    """콘솔 수동 실행의 대상(JSON {사용자: [{account, cycle}|계좌]})에서 Linux로 실행되는 계좌를 뺀다.
+    반환: (남은 대상 JSON — 하나도 안 남으면 None, 뺀 계좌 목록). 조회가 실패하면 그대로 (콘솔이 이미 한 번 걸러 보냄)."""
+    linux = linux_run_accounts()
+    if not linux:
+        return user_accounts_json, []
+    sel = json.loads(user_accounts_json)
+    kept, dropped = {}, []
+    for user, items in sel.items():
+        for it in items or []:
+            acc = int(it.get("account", 0)) if isinstance(it, dict) else int(it)
+            if (str(user).strip(), acc) in linux:
+                dropped.append(f"{user} {acc}번")
+            else:
+                kept.setdefault(user, []).append(it)
+    return (json.dumps(kept, ensure_ascii=False) if kept else None), sorted(set(dropped))
 
 
 def get_auth_user_ids() -> List[str]:

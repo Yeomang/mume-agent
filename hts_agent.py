@@ -303,6 +303,19 @@ def run_job(
               f"user_accounts={user_accounts or '-'}, test_mode={test_mode}, "
               f"date_from={date_from or '-'}, date_to={date_to or '-'}")
 
+    # 콘솔에서 'Linux로 실행'으로 바꾼 계좌는 Linux 서버가 실행 — 여기서는 빼고 (콘솔도 이미 걸러 보내지만 한 번 더)
+    if user_accounts:
+        try:
+            from automation_target_store import drop_linux_accounts
+            user_accounts, dropped = drop_linux_accounts(user_accounts)
+        except Exception as e:
+            dropped = []
+            write_log("WARN", job, f"Linux 실행 계좌 확인 실패: {e}")
+        if dropped:
+            write_log("SKIP_LINUX", job, f"Linux로 실행되는 계좌라 뺌: {dropped}")
+        if user_accounts is None:
+            return {"message": f"고른 계좌({', '.join(dropped)})가 모두 Linux로 실행되는 계좌라 Windows에서는 실행하지 않았습니다."}
+
     # 비밀번호 검증
     if user_accounts:
         try:
