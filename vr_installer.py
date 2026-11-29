@@ -253,6 +253,36 @@ def vr_logs(max_lines: int = 300):
     return {"text": "\n".join(text.splitlines()[-max_lines:])}
 
 
+@router.post("/vr/stop")
+def vr_stop():
+    """VR을 Linux 서버로 옮길 때 — 이 서버의 VR을 멈추고 다시 켜지지 않게 한다 (감시 끄기·자동 시작 작업 끄기·프로세스 종료).
+    설정·기록은 지우지 않는다 (되돌리려면 웹에서 VR을 다시 설치하면 됨)."""
+    if not _installed():
+        return {"ok": True, "detail": "VR 에이전트가 설치돼 있지 않아요"}
+    if _RUNNING["on"]:
+        raise HTTPException(status_code=409, detail="VR 설치가 진행 중이에요. 끝난 뒤 다시 시도해 주세요.")
+    path = VR_DIR / "vr_config.json"
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+        cfg["watchdog"] = False
+        cfg["moved_to_linux"] = _now()
+        path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"VR 설정을 바꾸지 못했어요: {e}")
+    tasks = _tasks() if os.name == "nt" else []
+    for t in tasks:
+        _run(["schtasks", "/end", "/tn", t], timeout=20)
+        _run(["schtasks", "/change", "/tn", t, "/disable"], timeout=20)
+    killed = []
+    if os.name == "nt":
+        for pid in _pids("cmd.exe", "run_vr_agent.bat") + _vr_pids():
+            if _run(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=20).returncode == 0:
+                killed.append(pid)
+    detail = f"VR 멈춤 (Linux로 옮김) — 종료 {len(killed)}개, 자동 시작 끔 {tasks}"
+    _record("stop", detail)
+    return {"ok": True, "detail": detail, "killed": killed, "tasks": tasks}
+
+
 @router.post("/vr/agent-restart")
 def vr_agent_restart():
     if not _installed():
@@ -354,6 +384,8 @@ def _install(p: dict):
         keyring.set_password("vr_console", "agent_key", p["agent_key"])
         cfg_path = VR_DIR / "vr_config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig")) if cfg_path.exists() else {}
+        if cfg.pop("moved_to_linux", None):   # Linux로 옮겼다가 이 서버에 다시 설치 — 감시를 다시 켠다
+            cfg.pop("watchdog", None)
         if not p.get("telegram") and not cfg.get("telegram_mode"):
             # 처음 설치: 무매 주문 알림 봇이 있으면 같이 쓰고, 없으면 웹 알림만 (나중에 웹 초기 설정에서 변경)
             p["telegram"] = {"mode": "mume" if Config.TELEGRAM_BOT_TOKEN_ORDER and Config.TELEGRAM_CHAT_ID else "off"}

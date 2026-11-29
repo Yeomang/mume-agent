@@ -77,6 +77,7 @@ pip install -r requirements.txt
 | GET | `/cert-status` | 인증서 만료공지로 확인한 사용자별 만료 예정 (콘솔 팝업·배너) |
 | POST | `/update-passwords` | 비밀번호 저장 (Windows Credential Manager) |
 | POST | `/delete-passwords` | 비밀번호 삭제 |
+| POST | `/vr/stop` | VR을 Linux 서버로 옮길 때 이 서버 VR 멈춤 (감시·자동 시작 끔) |
 | POST | `/deploy` | 원격 배포 (GitHub Release zip 다운로드 & 적용) |
 | GET | `/deploy-status` | 마지막 배포 시각(`deployed_at`) + 설치 버전(`version` — 배포 zip의 `agent_version.py`, Actions가 생성) |
 

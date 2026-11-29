@@ -4,7 +4,7 @@
 
 웹 콘솔([mume-console](../mume-console))에서 HTTP API로 제어하며, 스케줄 또는 수동으로 작업을 실행한다.
 
-> **최종 업데이트:** 2026-11-29
+> **최종 업데이트:** 2026-11-30
 
 ---
 
@@ -12,6 +12,7 @@
 
 | 날짜 | 내용 |
 |------|------|
+| 2026-11-30 | `POST /vr/stop` — VR을 Linux 서버로 옮길 때 콘솔이 부름: 감시 끄기(`watchdog: false`, `moved_to_linux`)·자동 시작 작업 끄기·VR 프로세스 종료 (설정·기록은 그대로). 웹에서 Windows에 다시 설치하면 감시 다시 켬 |
 | 2026-11-29 | Linux 서버로 계좌별 전환 지원 — 콘솔에서 실행 위치를 "Linux로 실행"(user_accounts.run_on = linux, 콘솔 050 마이그레이션)으로 바꾼 계좌는 정해진 작업(automation_target_store)과 콘솔 수동 실행(hts_agent /run)에서 건너뜀 (Linux 서버 meritz-agent가 주문·반영). 마이그레이션 전이면 예전과 같음 |
 | 2026-11-26 | [보안] `/deploy` 배포 URL 검사 강화(`hts_agent._is_allowed_release_url`) — 예전엔 `github.com/yeomang` 앞부분만 봐서 `github.com/yeomangx/...` 같은 다른 계정·저장소 zip도 받아 코드를 바꿀 수 있었음. 이제 `https://github.com/Yeomang/mume-agent/releases/download/`로 시작하는 주소만 허용(https·github.com·기본 포트만, 사용자정보·쿼리·`..`·`%`·`//`·역슬래시 거부). 콘솔·Actions가 보내는 주소는 이것뿐이라 배포는 그대로 |
 | 2026-11-26 | 아침 체결 메시지: 브로커가 거부한 주문은 빼고 표시 (저녁에 거부 알림을 이미 보냈고, '미체결'로 보이면 헷갈림) |
