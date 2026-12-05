@@ -1,8 +1,9 @@
 name: Release & Deploy
 
+# 2026-12-05: 회원 모두 공용 자동매매 서버(meritz-agent)로 옮겨 push 자동 배포를 끔 —
+# 이 저장소를 고쳐도 회원 Windows(Lightsail) 서버가 다시 시작되지 않게. 꼭 필요하면 GitHub Actions에서 손으로 실행.
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 jobs:
   release:
